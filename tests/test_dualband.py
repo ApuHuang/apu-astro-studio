@@ -183,3 +183,70 @@ def test_measured_noise_gain():
 
 def test_sensor_table_loads():
     assert isinstance(db.load_sensors(), dict)
+
+
+# ---------------------------------------------------------------------- Ha 與 OIII 細結構有物理相關時
+
+
+def _correlated_scene(rho: float, pure_cut: int = 150, seed: int = 0, h: int = 768, w: int = 1024, noise=0.0008):
+    """OIII 的細結構跟 Ha 的相關係數 ρ（電離前緣、殼層）；左邊 pure_cut px 是純 Ha（約 15% 面積）。"""
+    from scipy import ndimage
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:h, 0:w].astype(float)
+
+    def tex():
+        t = ndimage.gaussian_filter(rng.normal(0, 1, (h, w)), 4)
+        return t / t.std()
+    th, ti = tex(), tex()
+    to = rho * th + np.sqrt(1 - rho ** 2) * ti
+    ha = 0.25 * np.exp(-(((xx - 400) / 300) ** 2 + ((yy - 380) / 260) ** 2)) * np.clip(1 + 0.35 * th, 0.05, None)
+    o3 = (0.10 * np.exp(-(((xx - 500) / 320) ** 2 + ((yy - 400) / 200) ** 2)) * (xx > pure_cut)
+          * np.clip(1 + 0.35 * to, 0.05, None))
+    m = db.response(QE).matrix
+    img = m[:, 0, None, None] * ha + m[:, 1, None, None] * o3 + 0.02 + rng.normal(0, noise, (3, h, w))
+    return img.astype(np.float32), ha, o3
+
+
+def _hp_bins(img, k=4, r=7):
+    from scipy import ndimage
+    c, h, w = img.shape
+    b = img[:, :h // k * k, :w // k * k].reshape(c, h // k, k, w // k, k).mean((2, 4))
+    hp = b - np.stack([ndimage.uniform_filter(x, r) for x in b])
+    noise = np.sqrt(sum((1.4826 * np.median(np.abs(np.diff(x, axis=1))) / np.sqrt(2) / k) ** 2 for x in img))
+    return hp, noise
+
+
+@pytest.fixture(scope="module")
+def rho_table():
+    out = {}
+    want = db.response(QE).directions()[:, 0]
+    for rho in (0.0, 0.3, 0.6, 0.9):
+        img, ha, o3 = _correlated_scene(rho)
+        hp, noise = _hp_bins(img)
+        v = hp.reshape(3, -1).T
+        mode = db.structure_mode(v[np.linalg.norm(v, axis=1) > 6 * noise])
+        tail = db.structure_tail(hp, noise)
+        m = db.crosstalk_metrics(*db.unmix(img - 0.02, db.response(QE))[:2], snr_min=20)
+        out[rho] = {"mode": float(np.abs(mode["ha_dir"] - want).max()),
+                    "tail": float(np.abs(tail["ha_dir"] - want).max()),
+                    "hp_slope": m["hp_slope"], "hp_corr": m["hp_corr"], "env_slope": m["env_slope"]}
+    print("\nρ    峰值法偏差  分區法偏差  高通斜率  高通相關  下包絡斜率（矩陣正確、純 Ha 約 15%）")
+    for rho, r in out.items():
+        print(f"{rho:.1f}  {r['mode']:.4f}      {r['tail']:.4f}      {r['hp_slope']:+.3f}    {r['hp_corr']:+.3f}    "
+              f"{r['env_slope']:+.3f}")
+    return out
+
+
+def test_self_calibration_robust_to_correlated_structure(rho_table):
+    """取峰值的 structure_mode 在 ρ 大時跑到混合方向；分區、只用一維的塊、取 R 端那團的 structure_tail 不會。"""
+    for rho, r in rho_table.items():
+        assert r["tail"] < 0.01, rho
+    assert rho_table[0.9]["mode"] > 0.05            # 峰值法的盲點（留著當紀錄：改方法的原因）
+
+
+def test_metrics_nonzero_with_correct_matrix(rho_table):
+    """矩陣完全正確時：高通相關隨 ρ 變大（不是 0，只有跟單色答案比才有意義）；純 Ha 只在部分亮度時
+    下包絡斜率是正的（正斜率不能直接當成「低估」）。"""
+    slopes = [rho_table[r]["hp_slope"] for r in (0.0, 0.3, 0.6, 0.9)]
+    assert abs(slopes[0]) < 0.03 and all(b > a for a, b in zip(slopes, slopes[1:]))
+    assert all(rho_table[r]["env_slope"] > 0.05 for r in rho_table)

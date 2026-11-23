@@ -432,41 +432,56 @@ def main() -> int:
     if "hp_slope" in tm:
         log(f"| 單色答案（換成{best}的單位） | {tm.get('env_slope', float('nan')):+.4f} | {tm['hp_slope']:+.4f} | "
             f"{tm['hp_corr']:+.3f} |")
-    log("- 下包絡斜率：串擾對的話跟單色答案一樣（純 Ha 區 OIII≈0 → 接近 0）；比答案小（往負）＝G/B 的 Ha 串擾高估")
-    log("- 高通斜率：比單色答案大＝串擾低估（Ha 的結構留在 OIII 裡）；答案本身的值就是真實 OIII 與 Ha 的結構相關")
+    log("- **下包絡斜率**：負斜率可信＝G/B 的 Ha 串擾高估（純 Ha 區被扣成負的）。正斜率只有在每個 Ha 亮度組都有"
+        "純 Ha 像素時才代表低估；純 Ha 只出現在部分亮度時，矩陣正確也會是正的（合成：純 Ha 15%，+0.13～+0.33）。"
+        "跟單色答案的值比較最可靠")
+    log("- **高通斜率／相關**：只有在有單色標準答案時有意義（跟答案那一列比，大＝串擾低估）。真實星雲 Ha 與 OIII 的細結構"
+        "有物理相關，正確分離也不會是 0（合成：相關 ρ＝0.3／0.6／0.9 時斜率 +0.11／+0.21／+0.31）")
 
     # ---- (c) 自我校準
     log("\n## (c) 自我校準：只用雙峰資料估 Ha 欄方向")
     tojson = lambda d: {k_: (v_.tolist() if isinstance(v_, np.ndarray) else v_) for k_, v_ in d.items()}  # noqa: E731
-    # 主要：局部結構的方向（高通後的分箱；純 Ha 區的結構正好沿著 Ha 欄），不受背景影響
+    # 高通後的分箱（天空、光害梯度、各色版偏移都被拿掉，不用先扣背景）
     kb = a.struct_bin
     sb4 = [binned(dual[i], ok, kb) for i in range(3)]
     use4 = sb4[0][1] >= 0.8
     wsum = ndimage.uniform_filter(use4.astype(float), 7)
     hp = np.stack([b - ndimage.uniform_filter(np.where(use4, b, 0), 7) / np.maximum(wsum, 1e-6) for b, _f in sb4])
     good_hp = use4 & (wsum > 0.8)
-    mag = np.linalg.norm(hp, axis=0)
-    hp_noise = float(np.sqrt(sum(robust_sigma(c[good_hp]) ** 2 for c in hp)))
-    strong = good_hp & (mag > a.struct_snr * hp_noise)
-    sm = db.structure_mode(hp[:, strong].T)
-    summary["self_calibration"] = {"structure": tojson(sm)}
+    hp[:, ~good_hp] = np.nan
+    # 噪聲：相鄰像素差（白噪聲近似）換到分箱。星雲佈滿畫面時，高通值本身的 MAD 主要是結構，不能當噪聲
+    pair = ok[:, :-1] & ok[:, 1:]
+    hp_noise = float(np.sqrt(sum((robust_sigma(np.diff(dual[i], axis=1)[pair][::5]) / np.sqrt(2) / kb) ** 2
+                                 for i in range(3))))
+    st = db.structure_tail(hp, hp_noise)
+    summary["self_calibration"] = {"tail": tojson(st)}
+    if st.get("ok"):
+        log(f"- **分區法（主要）**：Ha 欄方向 {fmt3(st['ha_dir'])}（{st['tiles']} 個一維的塊、用了 {st['used']} 個；"
+            f"用到的塊 R 比例的離散 {st['spread']:.4f}）")
+        log(f"  - 跟 (b) 實測的差 {fmt3(st['ha_dir'] - md[:, 0])}")
+        if curve is not None:
+            log(f"  - 跟曲線的差 {fmt3(st['ha_dir'] - curve.directions()[:, 0])}")
+    else:
+        log(f"- 分區法：沒有結果（{st.get('reason', '')}，一維的塊 {st.get('tiles')} 個）")
+    # 對照一：方向分布的峰值（Ha、OIII 細結構相關、純 Ha 區小時會跑到混合方向）
+    v = hp[:, good_hp].T
+    sm = db.structure_mode(v[np.linalg.norm(v, axis=1) > a.struct_snr * hp_noise])
+    summary["self_calibration"]["mode"] = tojson(sm)
     if sm.get("ok"):
-        log(f"- 局部結構：Ha 欄方向 {fmt3(sm['ha_dir'])}（{sm['n']} 個結構夠強的分箱；峰值佔權重 {sm['peak_fraction']:.0%}；"
-            f"平面度 {sm['planarity']:.2e}，越小越像兩欄的平面）")
-        log(f"  - 跟 (b) 實測的差 {fmt3(sm['ha_dir'] - md[:, 0])}")
+        line = f"- 峰值法（對照）：Ha 欄方向 {fmt3(sm['ha_dir'])}，跟 (b) 差 {fmt3(sm['ha_dir'] - md[:, 0])}"
         if curve is not None:
             ang = np.degrees(np.arccos(min(1.0, abs(float(sm["normal"] @ db.solver(curve.matrix)[1])))))
-            log(f"  - 跟曲線的差 {fmt3(sm['ha_dir'] - curve.directions()[:, 0])}；"
-                f"資料平面的法線跟曲線殘差方向夾角 {ang:.2f}°")
-    else:
-        log(f"- 局部結構：樣本不夠（{sm.get('n')} 個）")
-    # 對照：錐的邊緣（要先扣乾淨背景；星雲佈滿視野時背景多項式會吃掉一部分訊號）
+            line += f"；資料平面的法線跟曲線殘差方向夾角 {ang:.2f}°"
+        log(line)
+    # 對照二：錐的邊緣（要先扣乾淨背景；星雲佈滿視野時背景多項式會吃掉一部分訊號）
     ce = db.cone_edge(sub[:, emis].T)
     summary["self_calibration"]["cone"] = tojson(ce)
     if ce.get("ok"):
         log(f"- 錐的邊緣（對照）：Ha 欄方向 {fmt3(ce['ha_dir'])}，跟 (b) 差 {fmt3(ce['ha_dir'] - md[:, 0])}"
             f"（邊緣附近 {ce['n_edge']} 個分箱）")
-    log("- 純 Ha 的結構太少時峰值不明顯（峰值佔比低），結果不可靠。OIII 欄沒有純 OIII 的區域，量不到")
+    log("- 適用條件：分區法要畫面裡有純 Ha 的區域（合成測試：純 Ha 約 6% 面積、Ha／OIII 細結構相關 ρ 0～0.9 時"
+        "偏差 ≤0.009）；假設 OIII 與 Ha 的細結構不是系統性反相關。峰值法在 ρ≥0.6、純 Ha 15% 時偏 0.17～0.22。"
+        "OIII 欄沒有純 OIII 的區域，量不到")
 
     # ---- 噪聲放大（實測）
     log("\n## 噪聲放大（天空區實測；同樣的線訊號下，分離 ÷ 簡單擷取）")

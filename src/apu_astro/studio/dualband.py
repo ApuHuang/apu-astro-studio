@@ -235,6 +235,63 @@ def structure_mode(vectors: np.ndarray, weights: np.ndarray | None = None, width
             "planarity": float(ev[0] / ev.sum())}
 
 
+def structure_tail(hp: np.ndarray, noise: float, tile: int = 8, strong: float = 6.0, oned: float = 2.0,
+                   min_tiles: int = 5, keep_sigma: float = 3.0) -> dict:
+    """自我校準 Ha 欄方向（取代 structure_mode 的峰值）：分區，每一塊用高通向量的主方向，只取最偏 Ha 那端的塊。
+    為什麼不取峰值：實際星雲的 Ha 與 OIII 細結構有物理相關（電離前緣、殼層），有 OIII 的地方結構向量集中在
+    「Ha＋k·OIII」的方向，比純 Ha 區還多時峰值就跑到混合方向（合成：純 Ha 區 15%、相關 ρ＝0.9 時偏 0.23）。
+    做法：每塊（tile×tile 個分箱）對高通向量做 SVD，只用「真正一維」的塊：主成分夠強（> strong×噪聲）、
+    第二成分跟噪聲一樣小（< oned×噪聲）。純 Ha 的塊符合；有獨立 OIII 結構的混合塊不管相關多少都有第二成分。
+    純 Ha 的塊方向都一樣，在 R 比例上擠成一團；所以找「R 最高、而且 ±2σ 內至少 2×min_tiles 塊」的那一團當錨，
+    留下兩側都在 keep_sigma 倍「這塊方向的不確定度」以內的塊，重新置中一次後加權平均。
+    - 不用固定取前幾成：一維的塊裡還有 OIII 弱到看不出來的混合區（R 比較低），純 Ha 區小時會混進來
+      （合成：純 Ha 6%、ρ 0.9 偏 0.048）
+    - 不用最高的幾塊當錨：ρ≈0 時有些塊的 Ha、OIII 起伏剛好反向，主方向比純 Ha 還偏 R，零星分散（偏 0.015～0.055）
+    只用 R 比例排序、不加「一維」條件的話，ρ≈0 時混合區局部的組合會出現比純 Ha 還偏 R 的方向（合成：偏 0.05～0.09）。
+    hp：(3, H, W) 高通後的分箱影像；noise：高通向量長度的噪聲。"""
+    c, h, w = hp.shape
+    hb, wb = h // tile, w // tile
+    dirs, wts, errs = [], [], []
+    for i in range(hb):
+        for j in range(wb):
+            v = hp[:, i * tile:(i + 1) * tile, j * tile:(j + 1) * tile].reshape(3, -1).T
+            v = v[np.isfinite(v).all(axis=1)]
+            if len(v) < tile * tile // 2:
+                continue
+            _u, s, vt = np.linalg.svd(v, full_matrices=False)
+            s1 = s[0] / np.sqrt(len(v))
+            if s1 < strong * noise or s[1] / np.sqrt(len(v)) > oned * noise:
+                continue
+            d = vt[0] if vt[0].sum() > 0 else -vt[0]
+            if d.sum() <= 0:
+                continue
+            dirs.append(d / d.sum())
+            wts.append(s1 ** 2)
+            errs.append(noise / s1 / np.sqrt(len(v)) / d.sum())     # 主方向的角度誤差，換到加總為 1 的比例
+    if len(dirs) < min_tiles:
+        return {"ok": False, "tiles": len(dirs)}
+    dirs, wts, errs = np.array(dirs), np.array(wts), np.array(errs)
+    r = dirs[:, 0]
+    e = np.maximum(errs, 1e-4)
+    dens = np.array([(np.abs(r - r[i]) < 2 * np.maximum(e, e[i])).sum() for i in range(len(r))])
+    cand = np.flatnonzero(dens >= 2 * min_tiles)
+    if len(cand) == 0:
+        cand = np.flatnonzero(dens >= min_tiles)
+    if len(cand) == 0:
+        return {"ok": False, "tiles": len(dirs), "reason": "沒有聚成一團的方向"}
+    anchor = float(r[cand].max())
+    for _ in range(3):                                   # 兩側都篩、重新置中
+        sel = np.flatnonzero(np.abs(r - anchor) < keep_sigma * e)
+        if len(sel) < min_tiles:
+            break
+        anchor = float(np.median(r[sel]))
+    if len(sel) < min_tiles:
+        return {"ok": False, "tiles": len(dirs), "reason": "錨附近的塊太少"}
+    ha = (dirs[sel] * wts[sel, None]).sum(axis=0) / wts[sel].sum()
+    return {"ok": True, "ha_dir": ha / ha.sum(), "tiles": len(dirs), "used": int(len(sel)),
+            "spread": float(np.std(dirs[sel, 0])), "r_range": (float(dirs[:, 0].min()), float(dirs[:, 0].max()))}
+
+
 def _box(a: np.ndarray, r: int) -> np.ndarray:
     """方框平均（只用 numpy：兩個方向各做一次累加和）。邊緣用縮小的框。"""
     out = np.asarray(a, np.float64)
