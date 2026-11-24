@@ -100,6 +100,31 @@ def naive_response(counts: tuple[float, float, float] = (1, 2, 1)) -> np.ndarray
     return np.array([[1.0, 0.0, 0.0], [0.0, g / (g + b), b / (g + b)]])
 
 
+# ---------------------------------------------------------------------- 公式（不需要知道整個矩陣）
+
+# NGC7635（ASI183MC＋ALP-T）實測 Ha 欄約 0.71／0.19／0.10（受連續光影響，範圍 R 0.68～0.74），
+# 換算成「每單位 R 的 Ha 在 (2G＋B)/3 裡留下多少」約 0.23。之後用平場量到精確值就換掉
+DEFAULT_LEAK = 0.23
+
+
+def leak_from_response(resp: Response | np.ndarray, counts=(1, 2, 1)) -> float:
+    """矩陣 → 公式的係數 k：簡單擷取的 OIII 裡，每單位 R 的 Ha 留下多少。"""
+    m = resp.matrix if isinstance(resp, Response) else np.asarray(resp, float)
+    a = naive_response(counts)
+    return float((a[1] @ m[:, 0]) / m[0, 0])
+
+
+def formula_split(planes: np.ndarray, leak: float = DEFAULT_LEAK, sky_r: float = 0.0,
+                  counts=(1, 2, 1)) -> tuple[np.ndarray, np.ndarray]:
+    """公式版的分離（PixInsight PixelMath 常見的寫法）：Ha ＝ R；OIII ＝ (nG·G＋nB·B)/(nG＋nB) − k·(R − 天空)。
+    扣的是 R 裡天空以上的部分，背景高度不變。OIII 漏進 R 的那一點（約 4～9%）不扣：Ha 通常比 OIII 強好幾倍，影響小。
+    k 用 leak_from_response 從矩陣算，或用眼睛調到「只有 Ha 的細絲在 OIII 裡剛好消失、沒有變黑」。"""
+    p = np.asarray(planes, np.float32)
+    a = naive_response(counts).astype(np.float32)
+    o = np.tensordot(a[1], p, axes=1) - np.float32(leak) * (p[0] - np.float32(sky_r))
+    return p[0].copy(), o.astype(np.float32)
+
+
 # ---------------------------------------------------------------------- 分離
 
 
@@ -170,6 +195,58 @@ def fit_response(samples: np.ndarray, truth: np.ndarray, extra: np.ndarray | Non
     cond = float(np.linalg.cond(xs[:, :2] / (np.linalg.norm(xs[:, :2], axis=0) + 1e-30)))
     return coef[:2].T.copy(), {"n": int(keep.sum()), "n_total": len(samples), "truth_corr": corr, "cond": cond,
                                "extra_coef": coef[2:].T.copy() if extra is not None else None}
+
+
+def star_continuum(dual_flux: np.ndarray, ha_flux: np.ndarray, oiii_flux: np.ndarray) -> dict:
+    """連續光的常數（星點就是純連續光）：c＝連續光在雙峰三色的比例、kH／kO＝同一份連續光在單色 Ha／OIII 的量
+    （都以雙峰三色和為 1 單位）。dual_flux (N, 3)、ha_flux (N,)、oiii_flux (N,)：同一批星的孔徑光通量。
+    星的顏色各不相同（溫度），取中位數；星雲的連續光（散射星光）顏色可能不一樣，是近似。"""
+    f = np.asarray(dual_flux, float)
+    tot = f.sum(axis=1)
+    ok = (tot > 0) & np.isfinite(ha_flux) & np.isfinite(oiii_flux)
+    c = np.median(f[ok] / tot[ok, None], axis=0)
+    return {"c": c / c.sum(), "kH": float(np.median(np.asarray(ha_flux)[ok] / tot[ok])),
+            "kO": float(np.median(np.asarray(oiii_flux)[ok] / tot[ok])), "n": int(ok.sum())}
+
+
+def fit_response_continuum(samples: np.ndarray, truth: np.ndarray, extra: np.ndarray | None, cont: dict,
+                           iters: int = 30, clip: float = 4.0) -> tuple[np.ndarray, dict]:
+    """實測響應，扣掉連續光的影響。單色答案也含連續光（通帶寬度跟雙峰不同），星雲裡的連續光（散射星光、
+    沒解析的暗星）又跟 Ha 的分布相關，fit_response 會把它算進 Ha 欄（NGC7635：Ha 欄的 G 隨發射區門檻
+    0.21 → 0.17，越亮越少）。模型（每個分箱 i，C_i＝連續光量，未知）：
+        p_i ＝ K·(t_i − k·C_i) ＋ c·C_i ＋ 背景_i
+    t＝單色答案 (Ha, OIII)、k＝(kH, kO)、c＝連續光在雙峰三色的方向（star_continuum 從星點量）。
+    交替最小平方：固定 K 解每個 C_i（殘差投影到 c − K·k 上）；固定 C 解 K 與背景。C_i 限制 ≥ 0。
+    samples (N, 3)、truth (N, 2)、extra (N, m)：背景多項式。回傳 (3×2 K, 資訊)。"""
+    p = np.asarray(samples, float)
+    t = np.asarray(truth, float)
+    x_bg = np.zeros((len(p), 0)) if extra is None else np.asarray(extra, float)
+    c = np.asarray(cont["c"], float)
+    k = np.array([cont["kH"], cont["kO"]], float)
+    K, info0 = fit_response(p, t, extra, clip=clip)
+    C = np.zeros(len(p))
+    keep = np.ones(len(p), bool)
+    hist = []
+    for it in range(iters):
+        bg = np.linalg.lstsq(x_bg[keep], (p - (t - np.outer(C, k)) @ K.T - np.outer(C, c))[keep], rcond=None)[0] \
+            if x_bg.shape[1] else np.zeros((0, 3))
+        v = c - K @ k                                   # 每單位連續光，模型扣掉線之後剩在三色的方向
+        r = p - t @ K.T - x_bg @ bg
+        C = np.maximum((r @ v) / max(float(v @ v), 1e-30), 0.0)
+        # 固定 C：(p − c·C) 對 (t − k·C) 與背景迴歸
+        y = p - np.outer(C, c)
+        xx = np.column_stack([t - np.outer(C, k), x_bg])
+        coef = np.linalg.lstsq(xx[keep], y[keep], rcond=None)[0]
+        K_new = coef[:2].T
+        change = float(np.abs(K_new / K_new.sum(axis=0) - K / K.sum(axis=0)).max())
+        K = K_new
+        hist.append(change)
+        if change < 1e-5:
+            break
+    frac = float(np.median((np.outer(C, c).sum(axis=1)) / np.maximum(p.sum(axis=1) - (x_bg @ bg).sum(axis=1)
+                                                                       if x_bg.shape[1] else p.sum(axis=1), 1e-30)))
+    return K, {"iterations": len(hist), "last_change": hist[-1] if hist else float("nan"), "n": int(keep.sum()),
+               "continuum_fraction": frac, "C": C, "plain": info0}
 
 
 def cone_edge(samples: np.ndarray, snr: np.ndarray | None = None, quantile: float = 0.98) -> dict:

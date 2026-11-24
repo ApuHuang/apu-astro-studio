@@ -49,13 +49,47 @@ def detect(img: np.ndarray):
     return pstars.detect(np.asarray(img, np.float32), None)
 
 
-def register_to(src: np.ndarray, ref: np.ndarray, log) -> tuple[np.ndarray, dict]:
-    """把 src（單色）對齊到 ref（雙峰亮度）的座標。回傳（重取樣後的影像, 資訊）；對不到的地方是 NaN。"""
+def expected_scale(src_hdr, ref_hdr) -> float | None:
+    """src 的 1 px 等於 ref 的幾 px（header 的 FOCALLEN、XPIXSZ；缺一個就 None）。"""
+    try:
+        s = float(src_hdr["XPIXSZ"]) / float(src_hdr["FOCALLEN"])
+        r = float(ref_hdr["XPIXSZ"]) / float(ref_hdr["FOCALLEN"])
+        return s / r
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        return None
+
+
+def register_to(src: np.ndarray, ref: np.ndarray, log, scale: float | None = None) -> tuple[np.ndarray, dict]:
+    """把 src（單色）對齊到 ref（雙峰亮度）的座標。回傳（重取樣後的影像, 資訊）；對不到的地方是 NaN。
+    不同望遠鏡時（scale 從 header 算）兩邊視野差很多：Photons register 的三角形只用最亮的 25 顆，src 視野大的話
+    大多落在 ref 視野外 → 只用 src 上「ref 視野那麼大」的一塊裡的星，先試中央，不行再分區掃。"""
     from apu_photons import register as preg
     s, r = detect(src), detect(ref)
     sxy, rxy = np.column_stack([s.x, s.y]), np.column_stack([r.x, r.y])
-    m, rms, _i, _j = preg.register(sxy, rxy, expected_scale=None, max_residual=5.0)
-    info = {"scale": preg.scale_of(m), "rms_similarity": rms, "stars_src": len(s.x), "stars_ref": len(r.x)}
+    windows = [None]
+    if scale is not None and scale > 1.15:
+        h, w = src.shape
+        wh, ww = min(h, 1.3 * ref.shape[0] / scale), min(w, 1.3 * ref.shape[1] / scale)
+        cys = np.linspace(wh / 2, h - wh / 2, 5)
+        cxs = np.linspace(ww / 2, w - ww / 2, 5)
+        cands = sorted(((cy, cx) for cy in cys for cx in cxs), key=lambda c: (c[0] - h / 2) ** 2 + (c[1] - w / 2) ** 2)
+        windows = [(cy, cx, wh, ww) for cy, cx in cands]
+    m = rms = None
+    last = None
+    for win in windows:
+        sel = np.ones(len(sxy), bool) if win is None else (
+            (np.abs(sxy[:, 1] - win[0]) < win[2] / 2) & (np.abs(sxy[:, 0] - win[1]) < win[3] / 2))
+        if sel.sum() < 8:
+            continue
+        try:
+            m, rms, _i, _j = preg.register(sxy[sel], rxy, expected_scale=scale, max_residual=5.0)
+            break
+        except preg.RegistrationError as e:
+            last = e
+    if m is None:
+        raise last or RuntimeError("對不齊")
+    info = {"scale": preg.scale_of(m), "expected_scale": scale, "rms_similarity": rms, "stars_src": len(s.x),
+            "stars_ref": len(r.x)}
     dist = preg.fit_distortion(sxy, rxy, m, src.shape, ref.shape)
     inv_m = np.linalg.inv(m)
     if dist is not None:
@@ -108,7 +142,8 @@ def robust_sigma(x: np.ndarray) -> float:
 
 def star_mask(images: list[np.ndarray], fwhm: float, threshold: float = 3.0) -> np.ndarray:
     """星點遮罩（含暗星）：DAOStarFinder 找點光源（sharpness／roundness 篩掉星雲的延展結構；用細結構的高通找的話，
-    星雲紋理整片被當成星），每顆畫一個圓，半徑依峰值：2×FWHM 起，每亮 10 倍多 1×FWHM（最多 40 px）。"""
+    星雲紋理整片被當成星），每顆畫一個圓，半徑依峰值：1×FWHM 起（高斯星 94% 的光在裡面），每亮 10 倍多 0.8×FWHM
+    （最多 40 px）。以前 2×FWHM 起：NGC7635（銀河裡、3σ 找到 1.9 萬顆）三張聯集蓋掉 82%。"""
     from photutils.detection import DAOStarFinder
     out = None
     for img in images:
@@ -122,7 +157,7 @@ def star_mask(images: list[np.ndarray], fwhm: float, threshold: float = 3.0) -> 
             xc = "x_centroid" if "x_centroid" in tbl.colnames else "xcentroid"
             xs, ys = np.asarray(tbl[xc], float), np.asarray(tbl[xc.replace("x", "y", 1)], float)
             peak = np.asarray(tbl["peak"], float)
-            r = np.minimum(40, fwhm * (2 + np.log10(np.maximum(peak / (threshold * sig), 1))))
+            r = np.minimum(40, fwhm * (1 + 0.8 * np.log10(np.maximum(peak / (threshold * sig), 1))))
             h, w = a.shape
             for x, y, rr in zip(xs, ys, r):
                 R = int(np.ceil(rr))
@@ -251,9 +286,10 @@ def main() -> int:
     truth = {}
     reg_info = {}
     for name, p in (("Ha", a.ha), ("OIII", a.oiii)):
-        img, _h = load(p)
-        log(f"- 單色 {name}：{p}")
-        truth[name], reg_info[name] = register_to(mono(img), lum, log)
+        img, mh = load(p)
+        sc = expected_scale(mh, dhdr)
+        log(f"- 單色 {name}：{p}" + (f"（header 推算的倍率 {sc:.3f}）" if sc else ""))
+        truth[name], reg_info[name] = register_to(mono(img), lum, log, sc)
 
     # 星點大小一致：全部模糊到最胖的那個
     fw = {f"dual_{c}": fwhm_of(dual[i]) for i, c in enumerate("RGB")}
@@ -332,6 +368,36 @@ def main() -> int:
     log(f"- 實測 Ha 欄 {fmt3(md[:, 0])}、OIII 欄 {fmt3(md[:, 1])}")
     summary["measured"] = {"matrix": coef.tolist(), "directions": md.tolist(), **{k_: v_ for k_, v_ in finfo.items()
                                                                                   if k_ != "extra_coef"}}
+    # 另外兩種扣連續光的做法（只報告，(b) 主結果仍是一般迴歸，等實拍比較後再決定用哪一個）
+    #  1. 加連續光項：星點（純連續光）量連續光在雙峰三色的方向與在單色的量，交替最小平方解每個分箱的連續光。
+    #     限制：跟單色 Ha 答案成正比的連續光跟 Ha 欄分不開（數學上等價），只扣得掉不成正比的部分
+    #  2. 高通迴歸：分箱先高通（減掉周圍 15 個分箱的平均），平滑的連續光與背景都拿掉，只用 Ha、OIII 的細結構
+    stars_ = detect(np.nan_to_num(lum))
+    rows = []
+    for x, y in zip(stars_.x[:400], stars_.y[:400]):
+        vals = [aperture(img, y, x, 1.5 * target) for img in (dual[0], dual[1], dual[2], truth["Ha"], truth["OIII"])]
+        if all(np.isfinite(vals)) and min(vals) > 0:
+            rows.append(vals)
+    variants_b = {}
+    if len(rows) >= 20:
+        sv = np.array(rows)
+        cont = db.star_continuum(sv[:, :3], sv[:, 3], sv[:, 4])
+        Kc, cinfo = db.fit_response_continuum(samples, tr, extra, cont, iters=2000)
+        variants_b["加連續光項"] = db.Response(Kc).directions()
+        log(f"- 星點量的連續光：雙峰三色 {fmt3(cont['c'])}、單色 Ha {cont['kH']:.3g}、OIII {cont['kO']:.3g}"
+            f"（{cont['n']} 顆星）；發射區連續光佔比估 {cinfo['continuum_fraction']:.1%}")
+        summary["continuum_fit"] = {"c": cont["c"].tolist(), "kH": cont["kH"], "kO": cont["kO"],
+                                    "fraction": cinfo["continuum_fraction"], "iterations": cinfo["iterations"]}
+    hp_d = db.highpass_bins(np.nan_to_num(dual), ok, k, radius=7)
+    hp_t = db.highpass_bins(np.stack([np.nan_to_num(truth["Ha"]), np.nan_to_num(truth["OIII"])]), ok, k, radius=7)
+    sel_hp = emis & np.isfinite(hp_d).all(axis=0) & np.isfinite(hp_t).all(axis=0)
+    if sel_hp.sum() >= 30:
+        Kh, hinfo = db.fit_response(hp_d[:, sel_hp].T, hp_t[:, sel_hp].T, None)
+        variants_b["高通迴歸"] = db.Response(Kh).directions()
+        summary["highpass_fit"] = {"n": hinfo["n"], "truth_corr": hinfo["truth_corr"]}
+    for name_, dd in variants_b.items():
+        log(f"- {name_}：Ha 欄 {fmt3(dd[:, 0])}、OIII 欄 {fmt3(dd[:, 1])}")
+        summary.setdefault("measured_variants", {})[name_] = dd.tolist()
     if curve is not None:
         cd = curve.directions()
         log(f"- 曲線 Ha 欄 {fmt3(cd[:, 0])}、OIII 欄 {fmt3(cd[:, 1])}（{curve.source}）")
