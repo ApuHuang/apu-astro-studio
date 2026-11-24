@@ -80,6 +80,7 @@ class StudioPage(Page):
         self.expanded: set[int] = set()
         self.loading = False
         self._job: _Job | None = None
+        self._threads: list[threading.Thread] = []   # 還在跑的背景工作（關頁面時要等它們結束）
         self._gen = 0
         self._busy_since = 0.0
         self._last: dict[str, ch.Result] = {}
@@ -204,6 +205,21 @@ class StudioPage(Page):
     def close_page(self) -> None:
         if self._job is not None:
             self._job.cancelled.set()
+        # 等背景工作結束：取消只在每塊之間生效，AI 推論可能還在跑；
+        # 不等的話視窗／程式關掉時推論還在用 DirectML，會當掉
+        self.wait_idle(30.0)
+
+    def _spawn(self, fn, name: str) -> None:
+        self._threads = [t for t in self._threads if t.is_alive()]
+        self._threads.append(run_thread(fn, name))
+
+    def wait_idle(self, timeout: float = 30.0) -> bool:
+        """等所有背景工作結束（最多 timeout 秒）；都結束了回傳 True。結果的事件還在佇列裡，要再處理事件才會收到。"""
+        end = time.time() + timeout
+        for t in list(self._threads):
+            t.join(max(0.0, end - time.time()))
+        self._threads = [t for t in self._threads if t.is_alive()]
+        return not self._threads
 
     def ask_open(self) -> None:
         start = str(self.chain.source.paths[0].parent) if self.chain.source else load_settings().get("studio_dir", "")
@@ -249,7 +265,7 @@ class StudioPage(Page):
             except Exception as exc:  # noqa: BLE001
                 post(("error", -1, f"{exc}\n\n{traceback.format_exc()[-1200:]}"))
 
-        run_thread(work, "studio-open")
+        self._spawn(work, "studio-open")
 
     def _loaded(self, src: ch.Source, steps: list | None, meta: dict | None = None) -> None:
         self.loading = False
@@ -306,7 +322,7 @@ class StudioPage(Page):
                 return
             post(("filter", src, guess))
 
-        run_thread(work, "studio-filter")
+        self._spawn(work, "studio-filter")
 
     def _filter_found(self, src: ch.Source, guess) -> None:
         src.filter_guess = guess
@@ -665,7 +681,7 @@ class StudioPage(Page):
             except Exception as exc:  # noqa: BLE001
                 post(("error", -1, str(exc)))
 
-        run_thread(work, "studio-compose")
+        self._spawn(work, "studio-compose")
 
     def _build_step(self, lay: QVBoxLayout, step: ch.Step) -> None:
         tool = tools_mod.get(step.kind)
@@ -1244,7 +1260,7 @@ class StudioPage(Page):
             except Exception:  # noqa: BLE001
                 post(("error", job.gen, traceback.format_exc()))
 
-        run_thread(work, f"studio-{res}")
+        self._spawn(work, f"studio-{res}")
         self._set_busy(res, 0.0)
         if res == "inter":
             return
@@ -1597,7 +1613,7 @@ class StudioPage(Page):
             except Exception:  # noqa: BLE001
                 post(("error", job.gen, traceback.format_exc()))
 
-        run_thread(work, "studio-export")
+        self._spawn(work, "studio-export")
         self.set_status(lambda: str(T(f"出圖中：{path.name}…", f"Exporting {path.name}…")), 0.0)
         self.bridge.event.connect(self._exported_once)
 

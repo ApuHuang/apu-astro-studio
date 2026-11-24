@@ -222,8 +222,8 @@ def test_studio_page_opens_and_edits(app, window, tmp_path):
     assert page.image.inset.shape[1:] == (100, 140) and page.image.inset_pos == (60.0, 50.0)
     page._toggle_region()
     assert page.chain.region is None and page.image.inset is None and not page.region_btn.isChecked()
-    for job in [page._job] if page._job else []:
-        job.cancelled.set()
+    page.close_page()          # 取消並等背景工作（AI 推論）結束，不留到下一項測試
+    assert page.wait_idle(0)
 
 
 def test_region_matches_full_resolution_crop():
