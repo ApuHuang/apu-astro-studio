@@ -198,3 +198,33 @@ def test_detect_filter_matches_full_resolution():
     assert locus.detect_filter(img[0]).kind == "unknown"
     flat = np.full((3, 200, 200), 0.1, np.float32)
     assert locus.detect_filter(flat).kind == "unknown"
+
+
+def test_color_cal_locus_mode_fixes_tint_keeps_star_temperature():
+    """校色的「色軌」模式：色偏軸照色軌修到 G2V 在原點；色溫軸跟「依星點顏色」一樣（只換掉色偏）。"""
+    from apu_astro.studio.tools import Ctx, State, get
+    gains = (1.25, 1.0, 0.8)
+    img, _pos, _cols = _field(gains=gains, seed=3)
+    tool = get("color_cal")
+    ctx = Ctx(1.0)
+    p = {**tool.defaults(), "balance": "locus", "neutralize": False}
+    out = tool.run(State({"main": img}, {"main": "linear"}), p, "auto", None, ctx)
+    info = ctx.view["locus"]
+    assert info["gains"] is not None and not out.warnings
+    loc = locus.balance(out.layers["main"]).locus
+    assert abs(loc.offset) < 0.01                       # 修完色軌通過原點
+    stars = locus.gains_to_delta(ctx.stats[("balance", "main")].gains) if ("balance", "main") in ctx.stats else None
+    d_new = np.array(locus.gains_to_delta(info["gains"]))
+    if stars is not None:
+        assert abs((d_new - np.array(stars)) @ loc.direction) < 0.005   # 色溫軸跟依星點顏色一樣
+
+
+def test_color_cal_locus_falls_back_without_stars():
+    from apu_astro.studio.tools import Ctx, State, get
+    rng = np.random.default_rng(0)
+    img = (0.1 + 0.01 * rng.standard_normal((3, 120, 160))).astype(np.float32)
+    tool = get("color_cal")
+    out = tool.run(State({"main": img}, {"main": "linear"}), {**tool.defaults(), "balance": "locus"}, "auto", None,
+                   Ctx(1.0))
+    assert any("色軌" in str(w) for w in out.warnings)
+    assert np.isfinite(out.layers["main"]).all()
