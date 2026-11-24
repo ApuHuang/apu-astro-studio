@@ -272,6 +272,7 @@ def structure_tail(hp: np.ndarray, noise: float | None = None, tile: int = 8, st
     門檻（strong、oned）稍微改一點，同一組資料的最大偏差就在 0.003 與失敗之間跳。
     **分不出「沒有純 Ha 區」**：某一區 OIII 以固定的小比例跟著 Ha 走時，它在資料裡跟純 Ha 一樣（合成 OIII/Ha ≥ 0.05：
     偏 0.012～0.045，錨那團的離散 chi 跟有純 Ha 時重疊，不能拿來判斷）。
+    偏差兩個方向都有（留出 35 個：R 比例偏高 23 個、偏低 12 個；最大 −0.058 與 +0.037），跨目標不能取極值。
     所以這個結果只當檢查：有 QE 曲線或實測矩陣時用它們（choose_ha_direction），自我校準拿來比對。
     hp：(3, H, W) 高通後的分箱影像（highpass_bins），NaN＝無效。回傳的 chi（錨那團的離散 ÷ 預期誤差）只當參考。"""
     c, h, w = hp.shape
@@ -345,17 +346,19 @@ def choose_ha_direction(tail: dict, curve: Response | None = None, measured: np.
 
 
 def combine_targets(results: list[dict]) -> dict:
-    """跨目標累積 Ha 欄方向：取 R 比例最高的那個（極值），不取中位數。串擾是相機常數，每個目標的估計只會因為
-    「最純的地方還有一點 OIII」而往 OIII 偏（R 變低），真正的 Ha 欄是所有目標裡最偏 R 的那個。
-    **弱點**：自我校準的尾巴可能往 R 衝過頭（合成：殼層＋陡紋理時），取極值會選到它。所以回傳次高的跟它差多少，
-    差很多（超過 0.01）時那一個可能是離群，要人看。只用 ok 的結果。"""
+    """跨目標累積自我校準的 Ha 欄方向：**只報告分布，不自動取值**。
+    原本打算取 R 比例的極值（以為每個目標只會因為殘留的 OIII 往 OIII 偏），但合成留出測試兩邊都偏：
+    CFA＋陡紋理偏向 OIII（R −0.058，高估串擾）、CFA＋殼層＋陡紋理＋2 倍噪聲＋梯度偏向 R（+0.037，低估串擾），
+    非 CFA 系統性偏 R（+0.001～+0.014）、CFA 多半偏 OIII。所以取極值會選到離群的那個，取中位數也有系統偏差；
+    分布交給人看（或之後的實拍驗證決定怎麼取）。只用 ok 的結果。"""
     good = [(i, r) for i, r in enumerate(results) if r.get("ok")]
     if not good:
         return {"ok": False, "n": 0}
-    good.sort(key=lambda t: -t[1]["ha_dir"][0])
-    i, best = good[0]
-    gap = float(best["ha_dir"][0] - good[1][1]["ha_dir"][0]) if len(good) > 1 else float("nan")
-    return {"ok": True, "ha_dir": best["ha_dir"], "index": i, "n": len(good), "gap_to_next": gap}
+    d = np.array([r["ha_dir"] for _i, r in good], float)
+    q = np.quantile(d[:, 0], [0.0, 0.25, 0.5, 0.75, 1.0])
+    return {"ok": True, "n": len(good), "index": [i for i, _r in good], "ha_dirs": d,
+            "r_min": float(q[0]), "r_q1": float(q[1]), "r_median": float(q[2]), "r_q3": float(q[3]), "r_max": float(q[4]),
+            "r_spread": float(np.std(d[:, 0]))}
 
 
 def _box(a: np.ndarray, r: int) -> np.ndarray:

@@ -293,11 +293,14 @@ def test_no_pure_ha_is_biased_and_falls_back_to_curve():
     assert db.choose_ha_direction({"ok": False, "reason": "x"}, None)[0] is None
 
 
-def test_combine_targets_takes_reddest():
+def test_combine_targets_reports_distribution_only():
+    """偏差兩個方向都有，跨目標不自動取值，只給分布。"""
     res = [{"ok": True, "ha_dir": np.array([0.83, 0.11, 0.06])}, {"ok": True, "ha_dir": np.array([0.851, 0.106, 0.043])},
            {"ok": False}, {"ok": True, "ha_dir": np.array([0.845, 0.108, 0.047])}]
     out = db.combine_targets(res)
-    assert out["index"] == 1 and out["n"] == 3 and abs(out["gap_to_next"] - 0.006) < 1e-9
+    assert out["n"] == 3 and out["index"] == [0, 1, 3] and "ha_dir" not in out
+    assert abs(out["r_min"] - 0.83) < 1e-12 and abs(out["r_max"] - 0.851) < 1e-12 and abs(out["r_median"] - 0.845) < 1e-12
+    assert db.combine_targets([{"ok": False}])["ok"] is False
 
 
 def _cfa_master(ha, o3, fwhm=(2.86, 2.6, 2.6), lateral=(0.3, 0.0, -0.2), n_stars=400, noise=0.0008, seed=3):
