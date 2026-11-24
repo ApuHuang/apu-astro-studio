@@ -27,7 +27,7 @@ BRANCH_TEXT = {"starless": T("無星圖分支", "Starless branch"), "stars": T("
                "both": T("兩個分支都作用", "Both branches")}
 BRANCH_COLOR = {"starless": "#5aa9ff", "stars": "#ffb347", "both": "#b58cff"}
 GROUPS = [
-    (T("拉伸前", "Linear"), ["geometry", "gradient", "color_cal", "deconv", "star_split", "ai_denoise", "denoise",
+    (T("拉伸前", "Linear"), ["geometry", "dualband", "gradient", "color_cal", "deconv", "star_split", "ai_denoise", "denoise",
                             "stretch"]),
     (T("拉伸後", "Stretched"), ["color_grade", "curves", "sharpen", "denoise", "star_merge"]),
 ]

@@ -37,7 +37,7 @@ def _small_chain(monkeypatch, steps=None, size=(240, 320), image=None) -> ch.Cha
 
 def test_cost_declared():
     cheap = {t.kind for t in tools_mod.all_tools() if t.cost == "cheap"}
-    assert cheap == {"geometry", "color_cal", "color_grade", "curves", "stretch", "star_merge"}
+    assert cheap == {"geometry", "color_cal", "color_grade", "curves", "stretch", "star_merge", "dualband"}
 
 
 def test_inter_layer_is_quick_downsampled_and_only_reruns_changed_step(monkeypatch):

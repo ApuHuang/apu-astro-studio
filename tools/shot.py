@@ -88,6 +88,12 @@ def main() -> int:
         if stage is not None:
             page.steps_panel.select_stage(int(stage))
             pump(120.0, lambda: page.chain.cached(page.selected, "quick") is not None and page._job is None)
+        add = os.environ.get("SHOT_ADD")           # 加一步：種類@在第幾步後面（例如 dualband@0）
+        if add:
+            kind, _, after = add.partition("@")
+            page.steps_panel.select(int(after or 0))
+            page.add_step(kind)
+            pump(120.0, lambda: page.chain.cached(page.selected, "quick") is not None and page._job is None)
         sel = os.environ.get("SHOT_STEP")
         if sel is not None:
             page.steps_panel.select(int(sel))

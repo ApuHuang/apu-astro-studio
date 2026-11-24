@@ -270,4 +270,4 @@ def _load() -> None:
     if _loaded:
         return
     _loaded = True
-    from . import ai, color, detail, geometry, gradient, noise, stars, stretch  # noqa: F401
+    from . import ai, color, detail, dualband, geometry, gradient, noise, stars, stretch  # noqa: F401

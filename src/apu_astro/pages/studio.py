@@ -430,6 +430,11 @@ class StudioPage(Page):
             step.layer = "starless"
         at = self.selected + 1
         self.chain.steps.insert(at, step)
+        if kind == "dualband":
+            # 雙峰分離後是 HOO，後面的校色（依星點顏色白平衡）不適用：關掉（還在清單裡，要的話自己打開）
+            for s in self.chain.steps[at + 1:]:
+                if s.kind == "color_cal":
+                    s.enabled = False
         self.selected = at
         self._structure_changed()
 

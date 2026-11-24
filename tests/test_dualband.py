@@ -355,3 +355,44 @@ def test_self_calibration_cfa(rho):
     img, valid = _cfa_master(*_nebula(rho, seed=11))
     d, _st = _self_cal(img, valid)
     assert d < 0.01, d
+
+
+# ---------------------------------------------------------------------- 公式版（實驗步驟用）
+
+
+def test_leak_from_response_and_formula_removes_ha():
+    """k 由矩陣算；用正確的 k，純 Ha 區的 OIII 回到天空，有 OIII 的地方留下 OIII。"""
+    r = db.response(QE)
+    k = db.leak_from_response(r)
+    assert abs(k - (2 * QE["Ha"][1] + QE["Ha"][2]) / 3 / QE["Ha"][0]) < 1e-12
+    img, ha, o3, _ = _scene(stars=0)
+    sky = 0.02
+    h, o = db.formula_split(img, k, sky_r=sky)
+    o_sky = (2 * sky + sky) / 3
+    pure = (o3 < 1e-4) & (ha > 0.1)
+    m = r.matrix
+    expect = ((2 * m[1, 1] + m[2, 1]) / 3 - k * m[0, 1]) * o3        # 留下的只有真的 OIII（R 裡的 OIII 沒扣）
+    assert np.abs(o[pure] - o_sky - expect[pure]).max() < 1e-5      # 純 Ha 區：Ha 扣乾淨
+    _h0, o_naive = db.formula_split(img, 0.0)
+    assert np.median(o_naive[pure] - o_sky) > 0.01                  # 不扣的話 Ha 留在 OIII 裡
+    assert np.allclose(h, img[0])
+
+
+def test_dualband_step_in_chain():
+    """實驗步驟：不在預設流程；加進去之後輸出 HOO（G＝B＝OIII）、只看 OIII／Ha。"""
+    from pathlib import Path
+
+    from apu_astro.studio import chain as ch
+    img, ha, o3, _ = _scene(stars=0)
+    src = ch.Source([Path("synthetic.fits")], image=img.astype(np.float32))
+    assert "dualband" not in [s.kind for s in ch.default_steps(True)]
+    for output in ("hoo", "oiii", "ha"):
+        c = ch.Chain()
+        c.set_source(src)
+        c.steps = [ch.new_step("dualband", output=output)]
+        out = c.evaluate(0, "full").state.layers["main"]
+        assert out.shape == img.shape
+        if output == "hoo":
+            assert np.allclose(out[1], out[2]) and np.allclose(out[0], img[0])
+        else:
+            assert np.allclose(out[0], out[1]) and np.allclose(out[1], out[2])
