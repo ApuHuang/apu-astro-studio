@@ -80,6 +80,9 @@ def main() -> int:
         want = os.environ.get("SHOT_RES", "quick")
         last = len(page.chain.steps) - 1
         pump(600.0, lambda: page.chain.cached(last, want) is not None and (want == "quick" or page._job is None))
+        src = page.chain.source
+        if src.color and not src.compose:              # 背景認濾鏡（3～6 秒）
+            pump(60.0, lambda: src.filter_guess is not None)
         expand = os.environ.get("SHOT_EXPAND")     # 簡易顯示：展開哪幾個階段（0,1）
         if expand:
             for k in expand.split(","):

@@ -121,6 +121,7 @@ class Source:
     coverage_mask: np.ndarray | None = None
     channel_shift: dict = field(default_factory=dict)   # 三色對齊：各色版最大位移（px）
     psf_stars: tuple | None = None       # 開檔時挑好的星 (y, x, 半徑)：反摺積量星點形狀時直接用
+    filter_guess: object = None          # locus.FilterGuess：開檔後在背景從色軌方向猜的濾鏡（只用來提示）
 
     @property
     def color(self) -> bool:

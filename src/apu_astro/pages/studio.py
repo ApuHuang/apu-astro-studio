@@ -285,6 +285,48 @@ class StudioPage(Page):
         self.set_status(lambda: str(T(f"已開啟：{shape[-1]} × {shape[-2]}（{kind}），先用縮小的影像處理…",
                                       f"Opened {shape[-1]} × {shape[-2]} ({kind}); processing a preview…")), 0.0)
         self._request("quick")
+        self._detect_filter(src)
+
+    # ------------------------------------------------------------------ 認濾鏡（只提示，不改步驟）
+
+    FILTER_LABEL = {"broadband": T("寬頻", "broadband"), "triband": T("三峰濾鏡", "tri-band"),
+                    "dualband": T("雙峰濾鏡", "dual-band")}
+
+    def _detect_filter(self, src: ch.Source) -> None:
+        """彩色相機的單張 master：背景量色軌方向猜濾鏡（縮小 2 倍，3～6 秒）。多張單色合成的本來就知道是什麼。"""
+        if not src.color or src.compose or src.filter_guess is not None:
+            return
+        post = self.bridge.post
+
+        def work() -> None:
+            from ..studio import locus
+            try:
+                guess = locus.detect_filter(src.image)
+            except Exception:  # noqa: BLE001  猜不到就算了，不影響其他功能
+                return
+            post(("filter", src, guess))
+
+        run_thread(work, "studio-filter")
+
+    def _filter_found(self, src: ch.Source, guess) -> None:
+        src.filter_guess = guess
+        if src is not self.chain.source:
+            return
+        self._fill_steps()
+        self._filter_hint(src)
+
+    def _filter_hint(self, src: ch.Source, tries: int = 0) -> None:
+        """雙峰、而且還沒加雙峰分離：左下角提示一次（不改步驟）。等第一張預覽出來才顯示，不然還沒看到就消失了。"""
+        if src is not self.chain.source or src.filter_guess is None or src.filter_guess.kind != "dualband":
+            return
+        if any(s.kind == "dualband" for s in self.chain.steps):
+            return
+        if not self.image.has_image and tries < 240:
+            QTimer.singleShot(500, lambda: self._filter_hint(src, tries + 1))
+            return
+        self.image.set_note(str(T("看起來是雙峰濾鏡拍的：可以在「拉伸前」加「雙峰分離（實驗）」（校色會自動關掉）",
+                                  "Looks like a dual-band filter: try “Dual-band split (experimental)” under "
+                                  "“Before stretch”")), 20000)
 
     def reset_steps(self) -> None:
         src = self.chain.source
@@ -408,6 +450,9 @@ class StudioPage(Page):
         if src is not None:
             h, w = src.image.shape[-2:]
             sub = f"{w}×{h} · " + (str(T("彩色", "Colour")) if src.color else str(T("單色", "Mono")))
+            guess = src.filter_guess
+            if guess is not None and guess.kind in self.FILTER_LABEL:
+                sub += " · " + str(self.FILTER_LABEL[guess.kind])
         warn = {i for i, r in self._step_warnings().items() if r}
         self.steps_panel.set_presets(self.preset, sorted(self._custom_presets()))
         self.steps_panel.set_steps(self.chain.steps, src.title() if src else "", sub, self.selected, warn,
@@ -1220,6 +1265,8 @@ class StudioPage(Page):
         kind = ev[0]
         if kind == "loaded":
             self._loaded(ev[1], ev[2], ev[3] if len(ev) > 3 else None)
+        elif kind == "filter":
+            self._filter_found(ev[1], ev[2])
         elif kind == "recomposed":
             self.chain.source_changed()
             self.title_changed.emit()

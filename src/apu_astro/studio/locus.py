@@ -8,7 +8,7 @@
   濾鏡設定檔（along_ref：校正後「中位數星」在色軌上的位置）、經驗累積、airmass 修正
 增益在色指數空間裡只是平移：x＝B−G 平移 −2.5·log(gB/gG)、y＝G−R 平移 −2.5·log(gG/gR)。
 
-（第 1 階段只有這個模組與合成資料測試，還沒接進校色工具；實拍驗證先放著。）
+（還沒接進校色工具。detect_filter：從色軌方向猜濾鏡，開檔時給介面提示用。）
 """
 
 from __future__ import annotations
@@ -215,3 +215,70 @@ def balance(planes: np.ndarray, along_ref: float | None = None, **kw) -> Balance
         temp = float(along_ref - loc.along)
         delta = delta + temp * loc.direction
     return Balance(delta_to_gains(*delta), float(tint), temp, loc, ph)
+
+
+# ---------------------------------------------------------------------- 認濾鏡
+# 色軌方向（(B−G, G−R) 圖上往紅的角度）跟濾鏡的通帶有關，跟目標、光害、色偏無關（增益只平移、不轉方向）。
+# ASI183MC 實拍 20 張（2026-11-24，tools/validate_locus.py；縮小 2 倍量的偏差 ≤ 3.4°）：
+#   寬頻（沒有濾鏡）51.4 ± 0.7°（3 張）；Antlia Triband RGB Ultra 這一類 62.4 ± 1.2°（7 張）；
+#   Antlia ALP-T 雙峰這一類 89.1 ± 0.3°（10 張）。其他相機、濾鏡還沒量過 → 區間留空隙，落在中間就說「分不出來」
+FILTER_BANDS = {"broadband": (35.0, 55.5), "triband": (57.5, 72.0), "dualband": (82.0, 97.0)}
+DETECT_BIN = 2          # 縮小倍率（每張 3～6 秒；3 倍時 IC434 偏到 67°）
+DETECT_MIN_STARS = 60
+
+
+@dataclass
+class FilterGuess:
+    kind: str               # broadband／triband／dualband／unknown
+    angle: float            # 色軌方向（度）
+    angle_err: float        # bootstrap（度）
+    n: int
+
+
+def locus_angle(loc: Locus) -> float:
+    return float(np.degrees(np.arctan2(loc.direction[1], loc.direction[0])))
+
+
+def classify_angle(angle: float, err: float = 0.0) -> str:
+    """色軌方向 → 濾鏡種類；誤差範圍跨出區間（或落在空隙）就是 unknown。"""
+    for kind, (lo, hi) in FILTER_BANDS.items():
+        if lo <= angle - err and angle + err <= hi:
+            return kind
+    return "unknown"
+
+
+def detect_filter(planes: np.ndarray, bin_factor: int = DETECT_BIN, seed: int = 0) -> FilterGuess:
+    """從星色排成的方向猜濾鏡（彩色相機的 master）。只用來提示，不改任何處理。"""
+    p = np.asarray(planes, np.float32)
+    if p.ndim != 3 or p.shape[0] < 3:
+        return FilterGuess("unknown", float("nan"), float("nan"), 0)
+    p = p[:3]
+    k = max(int(bin_factor), 1)
+    if k > 1:
+        c, h, w = p.shape
+        h, w = h // k * k, w // k * k
+        p = p[:, :h, :w].reshape(c, h // k, k, w // k, k).mean(axis=(2, 4))
+    try:
+        ph = photometry(p, snr_min=30.0, max_stars=1500)
+    except Exception:  # noqa: BLE001  找不到星之類：當作分不出來
+        return FilterGuess("unknown", float("nan"), float("nan"), 0)
+    if len(ph.flux) < DETECT_MIN_STARS:
+        return FilterGuess("unknown", float("nan"), float("nan"), len(ph.flux))
+    x, y = colors(ph.flux)
+    loc = fit_locus(x, y, bootstrap=0)
+    ang = locus_angle(loc)
+    # 方向的 bootstrap（只重算 SVD，很快）
+    pts = np.column_stack([x, y])
+    keep = np.isfinite(pts).all(axis=1)
+    r = (pts - np.median(pts[keep], axis=0)) @ loc.normal
+    keep &= np.abs(r - np.median(r[keep])) < 3 * max(loc.scatter, 1e-4)
+    q = pts[keep]
+    rng = np.random.default_rng(seed)
+    angs = []
+    for _ in range(100):
+        s = q[rng.integers(0, len(q), len(q))]
+        d = np.linalg.svd(s - np.median(s, axis=0), full_matrices=False)[2][0]
+        d = d if d @ loc.direction > 0 else -d
+        angs.append(np.degrees(np.arctan2(d[1], d[0])))
+    err = float(np.std(angs))
+    return FilterGuess(classify_angle(ang, err), ang, err, loc.n)

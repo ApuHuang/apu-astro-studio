@@ -95,3 +95,28 @@ def test_adding_dualband_disables_color_cal(app, window, tmp_path):
     kinds = [s.kind for s in page.chain.steps]
     assert kinds[1] == "dualband"
     assert not page.chain.steps[kinds.index("color_cal")].enabled
+
+
+def test_filter_guess_shown(app, window, tmp_path):
+    """背景猜到濾鏡：步驟清單的副標題寫出來；雙峰而且還沒加雙峰分離時，左下角提示（不改步驟）。"""
+    import numpy as np
+    from astropy.io import fits
+    from apu_astro.studio import locus
+    img = tmp_path / "x.fits"
+    rng = np.random.default_rng(0)
+    fits.writeto(img, (0.1 + 0.01 * rng.standard_normal((3, 120, 160))).astype(np.float32))
+    window.step.set("process")
+    page = window.page("process")
+    page.open_paths([img])
+    pump(app, 30.0, lambda: page.chain.source is not None and not page.loading)
+    pump(app, 60.0, lambda: page.image.has_image)      # 提示等第一張預覽出來才顯示
+    before = [(s.kind, s.enabled) for s in page.chain.steps]
+    page._filter_found(page.chain.source, locus.FilterGuess("dualband", 89.0, 0.2, 500))
+    assert page.chain.source.filter_guess.kind == "dualband"
+    assert page.image.note_text and "雙峰" in page.image.note_text
+    assert [(s.kind, s.enabled) for s in page.chain.steps] == before
+    page.image.set_note(None)
+    page.selected = 0
+    page.add_step("dualband")
+    page._filter_found(page.chain.source, locus.FilterGuess("dualband", 89.0, 0.2, 500))
+    assert not page.image.note_text                 # 已經加了就不再提示

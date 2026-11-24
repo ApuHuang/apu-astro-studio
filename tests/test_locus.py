@@ -174,3 +174,27 @@ def test_gradient_and_channel_offsets():
 def test_gain_delta_roundtrip():
     g = (1.37, 1.0, 0.72)
     assert np.allclose(locus.delta_to_gains(*locus.gains_to_delta(g)), g)
+
+
+def test_classify_angle_bands():
+    """ASI183MC 實拍的三群（51°、62°、89°）各落在自己的區間；中間的空隙、誤差跨出區間的都說分不出來。"""
+    assert locus.classify_angle(51.4) == "broadband"
+    assert locus.classify_angle(62.4) == "triband"
+    assert locus.classify_angle(89.1) == "dualband"
+    assert locus.classify_angle(56.5) == "unknown"
+    assert locus.classify_angle(77.0) == "unknown"
+    assert locus.classify_angle(54.3, 2.0) == "unknown"
+
+
+def test_detect_filter_matches_full_resolution():
+    """縮小 2 倍量的色軌方向跟完整解析度一樣（合成黑體星場）；單色、沒有星的回 unknown。"""
+    img, _pos, _cols = _field(fwhm=(5.0, 5.0, 5.0), size=1200, n=500)
+    full = locus.balance(img).locus
+    g = locus.detect_filter(img)
+    assert g.n >= locus.DETECT_MIN_STARS
+    assert abs(g.angle - locus.locus_angle(full)) < 1.5
+    assert g.angle_err < 1.0
+    assert g.kind == locus.classify_angle(g.angle, g.angle_err)
+    assert locus.detect_filter(img[0]).kind == "unknown"
+    flat = np.full((3, 200, 200), 0.1, np.float32)
+    assert locus.detect_filter(flat).kind == "unknown"
