@@ -17,12 +17,19 @@ from . import T, Ctx, Tool, choice, register, section, slider, special, toggle
 # ---------------------------------------------------------------------- 校色
 
 LOCUS_MIN_STARS = 40      # 色軌模式：量到的星少於這個就退回依星點顏色
+# 跟星表校色的參考對照（tools/validate_locus_ref.py，16 組同一張圖校色前後的配對，2026-11-24）：
+# - 色偏軸：雙峰（色軌方向 ≥ 80°）色軌跟參考差 ±0.01 mag，不修；寬頻與三峰色軌固定多修 0.05～0.10 mag
+#   （7 張中位數 0.072，離散 0.03；參考的白點比 G2V 暖，寬譜帶下帶出一點色偏軸的分量）
+# - 色溫軸：寬頻「依星點顏色」固定少修 0.22 mag（3 張，離散 0.02）；三峰、雙峰的差太散（離散 0.09），不修
+LOCUS_TINT_BIAS = 0.072   # 色軌方向 < LOCUS_DUAL_ANGLE 時，色偏軸少修這麼多
+LOCUS_DUAL_ANGLE = 80.0
+LOCUS_TEMP_BIAS = {"broadband": 0.217}   # 依濾鏡（locus.classify_angle）在色溫軸多修這麼多
 
 
 def locus_gains(whole: np.ndarray, star_gains) -> dict:
     """色軌模式的倍率：色偏軸（垂直色軌，綠↔洋紅）用恆星色軌量（studio/locus.py，每張自己量得到），
-    色溫軸（沿色軌，藍↔黃）沿用「依星點顏色」的結果（色軌量不到色溫，要外部基準，還沒有）。
-    兩個軸互相垂直，所以「依星點顏色」的色溫不變、只換掉它的色偏。倍率跟依星點顏色一樣正規化成平均 1。
+    色溫軸（沿色軌，藍↔黃）用「依星點顏色」的結果（色軌量不到色溫）；兩軸各加上跟星表校色參考對照出的
+    固定修正（LOCUS_TINT_BIAS、LOCUS_TEMP_BIAS）。倍率跟依星點顏色一樣正規化成平均 1。
     回傳 {"gains", "tint", "stars_tint", "angle", "n", "kind"}；量不到時 gains 為 None。"""
     from .. import locus
     try:
@@ -33,13 +40,15 @@ def locus_gains(whole: np.ndarray, star_gains) -> dict:
     if loc.n < LOCUS_MIN_STARS:
         return {"gains": None, "n": int(loc.n)}
     d_stars = np.array(locus.gains_to_delta(star_gains))
-    along = float(d_stars @ loc.direction)
-    delta = b.tint * loc.normal + along * loc.direction
+    ang = locus.locus_angle(loc)
+    kind = locus.classify_angle(ang, 0.0)
+    tint = float(b.tint) - (LOCUS_TINT_BIAS if ang < LOCUS_DUAL_ANGLE else 0.0)
+    along = float(d_stars @ loc.direction) + LOCUS_TEMP_BIAS.get(kind, 0.0)
+    delta = tint * loc.normal + along * loc.direction
     g = np.array(locus.delta_to_gains(*delta))
     g /= g.mean()
-    ang = locus.locus_angle(loc)
-    return {"gains": tuple(float(v) for v in g), "tint": float(b.tint), "stars_tint": float(d_stars @ loc.normal),
-            "angle": ang, "n": int(loc.n), "kind": locus.classify_angle(ang, 0.0)}
+    return {"gains": tuple(float(v) for v in g), "tint": tint, "tint_raw": float(b.tint),
+            "stars_tint": float(d_stars @ loc.normal), "along": along, "angle": ang, "n": int(loc.n), "kind": kind}
 
 
 

@@ -201,8 +201,9 @@ def test_detect_filter_matches_full_resolution():
 
 
 def test_color_cal_locus_mode_fixes_tint_keeps_star_temperature():
-    """校色的「色軌」模式：色偏軸照色軌修到 G2V 在原點；色溫軸跟「依星點顏色」一樣（只換掉色偏）。"""
+    """校色的「色軌」模式：色偏軸照色軌修（再扣對照參考定的固定修正）；色溫軸＝依星點顏色＋依濾鏡的固定修正。"""
     from apu_astro.studio.tools import Ctx, State, get
+    from apu_astro.studio.tools import color as tcolor
     gains = (1.25, 1.0, 0.8)
     img, _pos, _cols = _field(gains=gains, seed=3)
     tool = get("color_cal")
@@ -211,12 +212,14 @@ def test_color_cal_locus_mode_fixes_tint_keeps_star_temperature():
     out = tool.run(State({"main": img}, {"main": "linear"}), p, "auto", None, ctx)
     info = ctx.view["locus"]
     assert info["gains"] is not None and not out.warnings
+    bias = tcolor.LOCUS_TINT_BIAS if info["angle"] < tcolor.LOCUS_DUAL_ANGLE else 0.0
+    assert info["tint"] == pytest.approx(info["tint_raw"] - bias)
     loc = locus.balance(out.layers["main"]).locus
-    assert abs(loc.offset) < 0.01                       # 修完色軌通過原點
-    stars = locus.gains_to_delta(ctx.stats[("balance", "main")].gains) if ("balance", "main") in ctx.stats else None
+    assert abs(loc.offset + bias) < 0.01                 # 修完色軌離原點剛好是固定修正量
+    stars = np.array(locus.gains_to_delta(ctx.stats[("balance", "main")].gains))
     d_new = np.array(locus.gains_to_delta(info["gains"]))
-    if stars is not None:
-        assert abs((d_new - np.array(stars)) @ loc.direction) < 0.005   # 色溫軸跟依星點顏色一樣
+    temp = tcolor.LOCUS_TEMP_BIAS.get(info["kind"], 0.0)
+    assert abs((d_new - stars) @ loc.direction - temp) < 0.005
 
 
 def test_color_cal_locus_falls_back_without_stars():
