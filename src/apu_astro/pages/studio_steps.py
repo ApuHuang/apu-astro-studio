@@ -127,7 +127,7 @@ class StepPanel(QFrame):
     def __init__(self) -> None:
         super().__init__()
         self.setObjectName("StepPanel")
-        self.setFixedWidth(250)
+        self.setMinimumWidth(250)           # 寬度由 side_splitter 管（可以拖曳）
         self.setStyleSheet(f"QFrame#StepPanel {{ background: {D.chrome}; border-right: 1px solid {D.separator}; }}")
         lay = QVBoxLayout(self)
         lay.setContentsMargins(8, 10, 8, 8)

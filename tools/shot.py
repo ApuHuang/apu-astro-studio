@@ -69,12 +69,19 @@ def main() -> int:
             page.view.set(view)
             pump(0.5)
     elif scenario == "process":
+        from apu_astro.settings import save_settings
         preset = os.environ.get("SHOT_PRESET")     # standard／apu／custom:名稱
         if preset:
-            from apu_astro.settings import save_settings
             save_settings(studio_preset=preset)
         win.step.set("process")
         page = win.page("process")
+        panel = os.environ.get("SHOT_PANEL")       # 兩側面板寬度（px）：左,右
+        if panel:
+            from PySide6.QtWidgets import QSplitter
+            lw, rw = (int(v) for v in panel.split(","))
+            sp = page.inspector.parentWidget()
+            if isinstance(sp, QSplitter):
+                sp.setSizes([lw, max(100, sp.width() - lw - rw), rw])
         page.open_paths([Path(a) for a in args])
         pump(60.0, lambda: page.chain.source is not None and not page.loading)
         want = os.environ.get("SHOT_RES", "quick")

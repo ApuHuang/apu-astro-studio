@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QFileDialog, QFormLayout, QGr
 
 from .. import icons
 from ..settings import load_settings, save_settings
-from ..studio import backend, chain as ch, export, masks, ops, presets
+from ..studio import backend, chain as ch, export, masks, ops, presets, tips
 from ..studio import tools as tools_mod
 from ..studio.tools import T, Cancelled, RegionOutside
 from ..theme import D
@@ -32,7 +32,7 @@ from ..ui.curves import CurveEditor
 from ..ui.histogram import Histogram
 from ..ui.imageview import ImageView
 from ..ui.var import Var
-from ..ui.widgets import (Hero, InfoButton, MetricRow, PanelGroup, ParameterSlider, ParameterToggle, Segmented,
+from ..ui.widgets import (Hero, InfoButton, side_splitter, MetricRow, PanelGroup, ParameterSlider, ParameterToggle, Segmented,
                           button, delayed, error, hline, label)
 from ..ui.worker import Bridge, run_thread
 from .base import Page
@@ -167,7 +167,6 @@ class StudioPage(Page):
         self.center = center
 
         self.inspector = QScrollArea()
-        self.inspector.setFixedWidth(D.panel_width + 16)
         self.inspector.setWidgetResizable(True)
         self.inspector.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.inspector.setStyleSheet(f"QScrollArea {{ background: {D.chrome}; border: none; "
@@ -176,9 +175,8 @@ class StudioPage(Page):
         h = QHBoxLayout(body)
         h.setContentsMargins(0, 0, 0, 0)
         h.setSpacing(0)
-        h.addWidget(self.steps_panel)
-        h.addWidget(center, 1)
-        h.addWidget(self.inspector)
+        # 左邊步驟清單、右側面板都可以拖曳調整寬度（英文版字比較長會切字）
+        h.addWidget(side_splitter(center, self.inspector, "process", D.panel_width + 16, self.steps_panel, 250), 1)
         ui = self.layout([self.layer_seg, self.view_seg],
                          [self.region_btn, self.settings_btn, self.open_btn, self.project_btn, self.export_btn],
                          body, None)
@@ -807,10 +805,30 @@ class StudioPage(Page):
         var.subscribe(changed)
         return var
 
+    def _tip(self, spec: dict, step: ch.Step) -> str | None:
+        """滑鼠停留說明：效果與反效果（studio/tips.py），沒有的話用控制項自己的 help。"""
+        return self._tip_html(tips.get(step.kind, spec.get("key") or spec["type"]) or spec.get("help"))
+
+    @staticmethod
+    def _tip_html(t) -> str | None:
+        if not t:
+            return None
+        # 包成固定寬度的 rich text：純文字的提示一行到底；只用 <qt> 的話寬度跟螢幕有關，有時擠成很窄
+        import html
+        return ("<table width='340'><tr><td>" + html.escape(str(t)).replace("\n", "<br>")
+                + "</td></tr></table>")
+
     def _control(self, spec: dict, step: ch.Step) -> QWidget | None:
+        w = self._control_widget(spec, step)
+        tip = self._tip(spec, step)
+        if w is not None and tip and not w.toolTip():
+            w.setToolTip(tip)           # 色輪、曲線、筆刷這些特殊控制項：整塊都顯示說明
+        return w
+
+    def _control_widget(self, spec: dict, step: ch.Step) -> QWidget | None:
         t = spec["type"]
         params = step.params
-        tip = str(spec["help"]) if spec.get("help") else None
+        tip = self._tip(spec, step)
         if t == "slider":
             var = self._bind(params, spec["key"])
             fmt = spec["fmt"]
@@ -956,29 +974,36 @@ class StudioPage(Page):
         combo.setCurrentIndex(keys.index(m.get("mode", "all")) if m.get("mode", "all") in keys else 0)
         combo.activated.connect(lambda i: mode.set(combo.itemData(i)))
         g.add(combo)
+        tip = lambda key: self._tip_html(tips.get("mask", key))  # noqa: E731
+        combo.setToolTip(tip("mode"))
         rng = lambda p: p.get("mode") in ("bright", "dark", "range")  # noqa: E731
         for key, title, show in (("lo", T("亮度下限", "From"), rng),
                                  ("hi", T("亮度上限", "To"), lambda p: p.get("mode") == "range")):
-            w = g.add(ParameterSlider(str(title), self._bind(m, key), 0, 1, lambda v: f"{v:.2f}", 0.01))
+            w = g.add(ParameterSlider(str(title), self._bind(m, key), 0, 1, lambda v: f"{v:.2f}", 0.01,
+                                      tooltip=tip(key)))
             self._visibility.append((w, show, m))
         col = lambda p: p.get("mode") == "color"  # noqa: E731
         pick = button(str(T("滴管：在畫面上點顏色", "Eyedropper: click a colour")),
                       on_click=lambda: self._toggle_tool("pick_mask"))
         pick.setIcon(icons.icon("dropper", D.label, 15))
+        pick.setToolTip(tip("pick"))
         g.add(pick)
         self._visibility.append((pick, col, m))
         self._mask_hue_var = self._bind(m, "hue")
         for key, title, lo, hi, fmt, var in (("hue", T("色相", "Hue"), 0, 360, "{:.0f}°", self._mask_hue_var),
                                              ("width", T("範圍", "Range"), 10, 180, "{:.0f}°", None)):
-            w = g.add(ParameterSlider(str(title), var or self._bind(m, key), lo, hi, lambda v, f=fmt: f.format(v), 1))
+            w = g.add(ParameterSlider(str(title), var or self._bind(m, key), lo, hi, lambda v, f=fmt: f.format(v), 1,
+                                      tooltip=tip(key)))
             self._visibility.append((w, col, m))
         brush = button(str(T("在畫面上畫範圍（右鍵擦）", "Paint the area (right-drag erases)")),
                        on_click=lambda: self._toggle_tool("brush_mask"))
         brush.setIcon(icons.icon("brush", D.label, 15))
+        brush.setToolTip(tip("brush"))
         g.add(brush)
         self._visibility.append((brush, lambda p: p.get("mode") == "brush", m))
-        g.add(ParameterSlider(str(T("羽化", "Feather")), self._bind(m, "feather"), 0, 100, lambda v: f"{v:.0f} px", 1))
-        g.add(ParameterToggle(str(T("反轉", "Invert")), self._bind(m, "invert")))
+        g.add(ParameterSlider(str(T("羽化", "Feather")), self._bind(m, "feather"), 0, 100, lambda v: f"{v:.0f} px", 1,
+                              tooltip=tip("feather")))
+        g.add(ParameterToggle(str(T("反轉", "Invert")), self._bind(m, "invert"), tooltip=tip("invert")))
         return g
 
     def _update_visibility(self) -> None:

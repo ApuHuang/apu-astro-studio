@@ -172,8 +172,26 @@ QCheckBox {{ spacing: 6px; }}
 """
 
 
+TOOLTIP_DELAY_MS = 1000     # 滑鼠停在選項上多久才顯示說明（Qt 預設 700 ms，移過去時一直跳出來很吵）
+
+
+def _style():
+    """Fusion，加上比較慢跳出的滑鼠停留說明。"""
+    from PySide6.QtWidgets import QProxyStyle, QStyle
+
+    class Style(QProxyStyle):
+        def styleHint(self, hint, option=None, widget=None, data=None):  # noqa: N802  Qt 的名字
+            if hint == QStyle.StyleHint.SH_ToolTip_WakeUpDelay:
+                return TOOLTIP_DELAY_MS
+            if hint == QStyle.StyleHint.SH_ToolTip_FallAsleepDelay:
+                return 3000
+            return super().styleHint(hint, option, widget, data)
+
+    return Style("Fusion")
+
+
 def apply_theme(app: QApplication) -> None:
-    app.setStyle("Fusion")
+    app.setStyle(_style())
     pal = QPalette()
     for role, color in ((QPalette.ColorRole.Window, D.base), (QPalette.ColorRole.Base, D.list_bg),
                         (QPalette.ColorRole.AlternateBase, D.list_alt), (QPalette.ColorRole.Text, D.label),
