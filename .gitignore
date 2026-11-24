@@ -13,3 +13,6 @@ dist-*/
 CLAUDE.md
 docs/handoff-*.md
 tools/ai/n2n_photons_sets.json
+
+# tools/deps.py：第一次 pin 前的組件狀態（退回 editable 用，本機的）
+.deps-state.json
