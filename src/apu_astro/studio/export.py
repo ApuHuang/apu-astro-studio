@@ -86,7 +86,36 @@ def finish(display: np.ndarray, o: ExportOptions) -> np.ndarray:
     return _watermark(resized, o)
 
 
-def save(display: np.ndarray, path: Path, o: ExportOptions, header=None, linear: np.ndarray | None = None) -> None:
+WB_VERSION = 1      # APUWBVER：白平衡紀錄的格式版本
+
+
+def wb_cards(notes: dict | None) -> list[tuple[str, object, str]]:
+    """校色步驟記下的白平衡（State.notes 各層的 "wb"）→ FITS 標頭卡片。沒有校色或關掉了就是空的。
+    APUWB_R／APUWB_B：乘到 R、B 的倍率（G＝1）；APUWBSRC：倍率從哪裡來（stars 依星點顏色、locus 色軌）；
+    色軌模式另外有 APUWBTNT（色偏軸修了多少 mag）、APUWBPRF（從色軌方向認的濾鏡）、APUWBRES（星色離色軌的散佈 mag）。"""
+    wb = None
+    for v in (notes or {}).values():
+        if isinstance(v, dict) and v.get("wb"):
+            wb = v["wb"]
+            break
+    if not wb or wb.get("gains") is None:
+        return []
+    r, g, b = (float(x) for x in wb["gains"][:3])
+    cards = [("APUWB_R", round(r / g, 6), "White balance gain R/G applied by APU Astro"),
+             ("APUWB_B", round(b / g, 6), "White balance gain B/G applied by APU Astro"),
+             ("APUWBSRC", str(wb.get("source", "")), "White balance source (stars, locus)")]
+    if wb.get("tint") is not None:
+        cards.append(("APUWBTNT", round(float(wb["tint"]), 4), "[mag] Tint correction across the stellar locus"))
+    if wb.get("profile"):
+        cards.append(("APUWBPRF", str(wb["profile"]), "Filter class from the stellar locus angle"))
+    if wb.get("residual") is not None:
+        cards.append(("APUWBRES", round(float(wb["residual"]), 4), "[mag] Star colour scatter about the locus"))
+    cards.append(("APUWBVER", WB_VERSION, "APU Astro white balance record version"))
+    return cards
+
+
+def save(display: np.ndarray, path: Path, o: ExportOptions, header=None, linear: np.ndarray | None = None,
+         extra: list | None = None) -> None:
     path = Path(path)
     suffix = path.suffix.lower()
     tmp = path.with_name(f".{path.stem}.saving{path.suffix}")
@@ -94,6 +123,11 @@ def save(display: np.ndarray, path: Path, o: ExportOptions, header=None, linear:
         if suffix in (".fit", ".fits", ".fts"):
             from apu_processing import api as papi
             data = linear if linear is not None else display
+            if extra:
+                from astropy.io import fits
+                header = header.copy() if isinstance(header, fits.Header) else fits.Header()
+                for key, value, comment in extra:
+                    header[key] = (value, comment)
             papi.save_fits(tmp, data[0] if data.ndim == 3 and data.shape[0] == 1 else data, header)
         else:
             p = finish(display, o)

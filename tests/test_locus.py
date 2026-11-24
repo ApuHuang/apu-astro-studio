@@ -231,3 +231,33 @@ def test_color_cal_locus_falls_back_without_stars():
                    Ctx(1.0))
     assert any("色軌" in str(w) for w in out.warnings)
     assert np.isfinite(out.layers["main"]).all()
+
+
+@pytest.mark.parametrize("mode", ["locus", "stars", "none"])
+def test_fits_export_records_white_balance(tmp_path, mode):
+    """出圖 FITS 的標頭記下白平衡：倍率（G＝1）、來源；色軌模式加色偏、濾鏡類別、散佈。不做白平衡就不寫。"""
+    from astropy.io import fits
+    from apu_astro.studio import export
+    from apu_astro.studio.tools import Ctx, State, get
+    img, _pos, _cols = _field(gains=(1.25, 1.0, 0.8), seed=3)
+    tool = get("color_cal")
+    ctx = Ctx(1.0)
+    out = tool.run(State({"main": img}, {"main": "linear"}), {**tool.defaults(), "balance": mode}, "auto", None, ctx)
+    cards = export.wb_cards(out.notes)
+    path = tmp_path / "x.fits"
+    export.save(np.zeros((3, 8, 8), np.float32), path, export.ExportOptions(), fits.Header({"OBJECT": "M42"}),
+                out.layers["main"], cards)
+    h = fits.getheader(path)
+    assert h["OBJECT"] == "M42"
+    if mode == "none":
+        assert "APUWB_R" not in h
+        return
+    g = ctx.view["gains"]
+    assert h["APUWB_R"] == pytest.approx(g[0] / g[1], rel=1e-5)
+    assert h["APUWB_B"] == pytest.approx(g[2] / g[1], rel=1e-5)
+    assert h["APUWBSRC"] == mode and h["APUWBVER"] == export.WB_VERSION
+    if mode == "locus":
+        assert h["APUWBTNT"] == pytest.approx(ctx.view["locus"]["tint"], abs=1e-4)
+        assert h["APUWBPRF"] in ("broadband", "triband", "dualband", "unknown") and h["APUWBRES"] > 0
+    else:
+        assert "APUWBTNT" not in h

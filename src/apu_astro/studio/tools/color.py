@@ -48,7 +48,8 @@ def locus_gains(whole: np.ndarray, star_gains) -> dict:
     g = np.array(locus.delta_to_gains(*delta))
     g /= g.mean()
     return {"gains": tuple(float(v) for v in g), "tint": tint, "tint_raw": float(b.tint),
-            "stars_tint": float(d_stars @ loc.normal), "along": along, "angle": ang, "n": int(loc.n), "kind": kind}
+            "stars_tint": float(d_stars @ loc.normal), "along": along, "angle": ang, "n": int(loc.n), "kind": kind,
+            "scatter": float(loc.scatter)}
 
 
 
@@ -142,6 +143,17 @@ class ColorCalibration(Tool):
             elif info.get("kind") == "dualband":
                 out.warnings.append(T("星色看起來是雙峰濾鏡拍的：白平衡在雙峰下沒有標準答案，色軌的色偏只當參考",
                                       "Looks like a dual-band filter: white balance has no reference here"))
+        # 白平衡紀錄：往下傳（State.notes），出圖時寫進 FITS 標頭（export.wb_cards）
+        gains = ctx.view.get("gains")
+        mode = params.get("balance", "stars")
+        wb = {"source": mode if gains is not None else "none", "gains": gains}
+        if mode == "locus" and info is not None:
+            if info.get("gains") is None:
+                wb["source"] = "stars"                  # 量不到色軌，退回依星點顏色
+            else:
+                wb.update(tint=info["tint"], profile=info["kind"], residual=info["scatter"])
+        for name in self.target_layers(state, layer):
+            out.notes.setdefault(name, {})["wb"] = wb
         return out
 
 

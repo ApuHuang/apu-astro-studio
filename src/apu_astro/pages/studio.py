@@ -1605,7 +1605,7 @@ class StudioPage(Page):
                                         lambda f, s: post(("progress", job.gen, f * 0.95, s, "full")))
                 disp = ch.display_of(r.state)
                 lin = ops.planes(r.state.layers.get("main", disp))
-                export.save(disp, path, opts, header, lin)
+                export.save(disp, path, opts, header, lin, export.wb_cards(r.state.notes))
                 post(("result", job.gen, r))
                 post(("exported", path.name))
             except Cancelled:
