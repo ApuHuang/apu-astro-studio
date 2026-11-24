@@ -235,8 +235,26 @@ def structure_mode(vectors: np.ndarray, weights: np.ndarray | None = None, width
             "planarity": float(ev[0] / ev.sum())}
 
 
-def structure_tail(hp: np.ndarray, noise: float, tile: int = 8, strong: float = 6.0, oned: float = 2.0,
-                   min_tiles: int = 5, keep_sigma: float = 3.0) -> dict:
+def highpass_bins(planes: np.ndarray, valid: np.ndarray | None = None, k: int = 4, radius: int = 7) -> np.ndarray:
+    """自我校準用的高通分箱：k×k 分箱平均，減掉周圍 (2·radius+1) 個分箱的平均（只算有效的分箱，正規化）。
+    無效的分箱（星點、沒資料）是 NaN；不把有效範圍往內侵蝕（星多的視野會整片沒了）。"""
+    c, h, w = planes.shape
+    hb, wb = h // k, w // k
+    ok = np.ones((h, w), bool) if valid is None else np.asarray(valid, bool)
+    okb = ok[:hb * k, :wb * k].reshape(hb, k, wb, k)
+    n = okb.sum(axis=(1, 3))
+    use = n >= 0.75 * k * k
+    out = np.full((c, hb, wb), np.nan, np.float32)
+    wsum = _box(use.astype(np.float64), radius)
+    for i in range(c):
+        b = np.where(ok, planes[i], 0)[:hb * k, :wb * k].reshape(hb, k, wb, k).sum(axis=(1, 3)) / np.maximum(n, 1)
+        loc = _box(np.where(use, b, 0.0), radius) / np.maximum(wsum, 1e-9)
+        out[i] = np.where(use & (wsum > 0.3), b - loc, np.nan)
+    return out
+
+
+def structure_tail(hp: np.ndarray, noise: float | None = None, tile: int = 8, strong: float = 10.0,
+                   oned: float = 2.0, min_tiles: int = 5, keep_sigma: float = 3.0) -> dict:
     """自我校準 Ha 欄方向（取代 structure_mode 的峰值）：分區，每一塊用高通向量的主方向，只取最偏 Ha 那端的塊。
     為什麼不取峰值：實際星雲的 Ha 與 OIII 細結構有物理相關（電離前緣、殼層），有 OIII 的地方結構向量集中在
     「Ha＋k·OIII」的方向，比純 Ha 區還多時峰值就跑到混合方向（合成：純 Ha 區 15%、相關 ρ＝0.9 時偏 0.23）。
@@ -245,31 +263,46 @@ def structure_tail(hp: np.ndarray, noise: float, tile: int = 8, strong: float = 
     純 Ha 的塊方向都一樣，在 R 比例上擠成一團；所以找「R 最高、而且 ±2σ 內至少 2×min_tiles 塊」的那一團當錨，
     留下兩側都在 keep_sigma 倍「這塊方向的不確定度」以內的塊，重新置中一次後加權平均。
     - 不用固定取前幾成：一維的塊裡還有 OIII 弱到看不出來的混合區（R 比較低），純 Ha 區小時會混進來
-      （合成：純 Ha 6%、ρ 0.9 偏 0.048）
-    - 不用最高的幾塊當錨：ρ≈0 時有些塊的 Ha、OIII 起伏剛好反向，主方向比純 Ha 還偏 R，零星分散（偏 0.015～0.055）
-    只用 R 比例排序、不加「一維」條件的話，ρ≈0 時混合區局部的組合會出現比純 Ha 還偏 R 的方向（合成：偏 0.05～0.09）。
-    hp：(3, H, W) 高通後的分箱影像；noise：高通向量長度的噪聲。"""
+    - 不用最高的幾塊當錨：ρ≈0 時有些塊的 Ha、OIII 起伏剛好反向，主方向比純 Ha 還偏 R，零星分散
+    噪聲：兩條線只張成一個平面，每塊的第三奇異值一定是平面外的純噪聲（分箱尺度、含解馬賽克的空間相關），
+    取所有塊的中位數當「一個方向的噪聲」。相鄰像素差估的噪聲不可靠：解馬賽克後偏低（合成 CFA：低估約 2.7 倍）、
+    星雲紋理多時偏高。noise 有給就用給的（同樣是一個方向的噪聲）。
+    **可靠度（合成測試，2026-11-23 定版 strong 10、oned 2.0 後用沒看過的種子跑）**：中位數偏差 0.002～0.003；
+    但尾巴不穩：CFA＋陡的紋理功率譜（k⁻³）偏 0.058 或沒有結果、殼層＋k⁻³＋2 倍噪聲＋殘留梯度一起時偏到 0.037；
+    門檻（strong、oned）稍微改一點，同一組資料的最大偏差就在 0.003 與失敗之間跳。
+    **分不出「沒有純 Ha 區」**：某一區 OIII 以固定的小比例跟著 Ha 走時，它在資料裡跟純 Ha 一樣（合成 OIII/Ha ≥ 0.05：
+    偏 0.012～0.045，錨那團的離散 chi 跟有純 Ha 時重疊，不能拿來判斷）。
+    所以這個結果只當檢查：有 QE 曲線或實測矩陣時用它們（choose_ha_direction），自我校準拿來比對。
+    hp：(3, H, W) 高通後的分箱影像（highpass_bins），NaN＝無效。回傳的 chi（錨那團的離散 ÷ 預期誤差）只當參考。"""
     c, h, w = hp.shape
     hb, wb = h // tile, w // tile
-    dirs, wts, errs = [], [], []
+    blocks = []
     for i in range(hb):
         for j in range(wb):
             v = hp[:, i * tile:(i + 1) * tile, j * tile:(j + 1) * tile].reshape(3, -1).T
             v = v[np.isfinite(v).all(axis=1)]
             if len(v) < tile * tile // 2:
                 continue
-            _u, s, vt = np.linalg.svd(v, full_matrices=False)
-            s1 = s[0] / np.sqrt(len(v))
-            if s1 < strong * noise or s[1] / np.sqrt(len(v)) > oned * noise:
-                continue
-            d = vt[0] if vt[0].sum() > 0 else -vt[0]
-            if d.sum() <= 0:
-                continue
-            dirs.append(d / d.sum())
-            wts.append(s1 ** 2)
-            errs.append(noise / s1 / np.sqrt(len(v)) / d.sum())     # 主方向的角度誤差，換到加總為 1 的比例
+            # 先扣塊內平均：要的是塊內的起伏。沒扣的話，殘留梯度的二次項在方框高通後留下的常數偏移
+            # 會被當成很強的一維結構（方向＝梯度的顏色；合成 CFA＋殘留梯度偏到 0.06）
+            _u, s, vt = np.linalg.svd(v - v.mean(axis=0), full_matrices=False)
+            blocks.append((s / np.sqrt(len(v)), vt, len(v)))
+    if len(blocks) < min_tiles:
+        return {"ok": False, "tiles": 0, "reason": "有效的塊太少"}
+    sig = float(np.median([b[0][2] for b in blocks])) if noise is None else float(noise)
+    dirs, wts, errs = [], [], []
+    for s, vt, n in blocks:
+        if s[0] < strong * sig or s[1] > oned * sig:
+            continue
+        d = vt[0] if vt[0].sum() > 0 else -vt[0]
+        if d.sum() <= 0:
+            continue
+        dirs.append(d / d.sum())
+        wts.append(s[0] ** 2)
+        errs.append(sig / s[0] / np.sqrt(n) / d.sum())          # 主方向的角度誤差，換到加總為 1 的比例
+    base = {"tiles": len(dirs), "blocks": len(blocks), "noise": sig}
     if len(dirs) < min_tiles:
-        return {"ok": False, "tiles": len(dirs)}
+        return {"ok": False, "reason": "一維的塊太少", **base}
     dirs, wts, errs = np.array(dirs), np.array(wts), np.array(errs)
     r = dirs[:, 0]
     e = np.maximum(errs, 1e-4)
@@ -278,18 +311,51 @@ def structure_tail(hp: np.ndarray, noise: float, tile: int = 8, strong: float = 
     if len(cand) == 0:
         cand = np.flatnonzero(dens >= min_tiles)
     if len(cand) == 0:
-        return {"ok": False, "tiles": len(dirs), "reason": "沒有聚成一團的方向"}
+        return {"ok": False, "reason": "沒有聚成一團的方向", **base}
     anchor = float(r[cand].max())
+    sel = np.flatnonzero(np.abs(r - anchor) < keep_sigma * e)
     for _ in range(3):                                   # 兩側都篩、重新置中
-        sel = np.flatnonzero(np.abs(r - anchor) < keep_sigma * e)
         if len(sel) < min_tiles:
             break
         anchor = float(np.median(r[sel]))
+        sel = np.flatnonzero(np.abs(r - anchor) < keep_sigma * e)
     if len(sel) < min_tiles:
-        return {"ok": False, "tiles": len(dirs), "reason": "錨附近的塊太少"}
+        return {"ok": False, "reason": "錨附近的塊太少", **base}
     ha = (dirs[sel] * wts[sel, None]).sum(axis=0) / wts[sel].sum()
-    return {"ok": True, "ha_dir": ha / ha.sum(), "tiles": len(dirs), "used": int(len(sel)),
-            "spread": float(np.std(dirs[sel, 0])), "r_range": (float(dirs[:, 0].min()), float(dirs[:, 0].max()))}
+    return {"ok": True, "chi": float(np.std(r[sel]) / np.median(e[sel])), "ha_dir": ha / ha.sum(),
+            "used": int(len(sel)), "spread": float(np.std(r[sel])), **base}
+
+
+def choose_ha_direction(tail: dict, curve: Response | None = None, measured: np.ndarray | None = None,
+                        tol: float = 0.01) -> tuple[np.ndarray | None, str]:
+    """Ha 欄方向用哪一個：實測矩陣（單色當答案，最可靠）＞ QE 曲線 ＞ 自我校準（只有前兩個都沒有時才用，標成未驗證）。
+    自我校準跟採用的那個差超過 tol 時寫在說明裡（可能是曲線的相機不對、或資料本身的問題，也可能是自我校準偏了）。"""
+    t = tail["ha_dir"] if tail.get("ok") else None
+    for name, ref in (("實測矩陣", measured), ("QE 曲線", curve.directions()[:, 0] if curve is not None else None)):
+        if ref is None:
+            continue
+        note = name
+        if t is not None:
+            diff = float(np.abs(t - ref).max())
+            note += f"（自我校準差 {diff:.3f}{'，超過 ' + str(tol) if diff > tol else ''}）"
+        return np.asarray(ref, float), note
+    if t is not None:
+        return t, "自我校準（未驗證：沒有 QE 曲線也沒有實測矩陣；沒有純 Ha 區時會偏向 OIII）"
+    return None, f"沒有可用的 Ha 欄（自我校準：{tail.get('reason', '')}）"
+
+
+def combine_targets(results: list[dict]) -> dict:
+    """跨目標累積 Ha 欄方向：取 R 比例最高的那個（極值），不取中位數。串擾是相機常數，每個目標的估計只會因為
+    「最純的地方還有一點 OIII」而往 OIII 偏（R 變低），真正的 Ha 欄是所有目標裡最偏 R 的那個。
+    **弱點**：自我校準的尾巴可能往 R 衝過頭（合成：殼層＋陡紋理時），取極值會選到它。所以回傳次高的跟它差多少，
+    差很多（超過 0.01）時那一個可能是離群，要人看。只用 ok 的結果。"""
+    good = [(i, r) for i, r in enumerate(results) if r.get("ok")]
+    if not good:
+        return {"ok": False, "n": 0}
+    good.sort(key=lambda t: -t[1]["ha_dir"][0])
+    i, best = good[0]
+    gap = float(best["ha_dir"][0] - good[1][1]["ha_dir"][0]) if len(good) > 1 else float("nan")
+    return {"ok": True, "ha_dir": best["ha_dir"], "index": i, "n": len(good), "gap_to_next": gap}
 
 
 def _box(a: np.ndarray, r: int) -> np.ndarray:

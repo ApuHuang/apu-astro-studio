@@ -185,68 +185,170 @@ def test_sensor_table_loads():
     assert isinstance(db.load_sensors(), dict)
 
 
-# ---------------------------------------------------------------------- Ha 與 OIII 細結構有物理相關時
+# ---------------------------------------------------------------------- 自我校準 (c)：合成星雲
+# 調整用（選門檻時看過）：高斯紋理、純 Ha 15%、ρ 0～0.9、種子 0。
+# 留出（定版 strong 10、oned 2.0 之後才跑，種子 201～203）：紋理功率譜 k^-2.2／k^-3、殼層 OIII、殘留梯度、2 倍噪聲。
+
+TRUE_HA = db.response(QE).directions()[:, 0]
 
 
-def _correlated_scene(rho: float, pure_cut: int = 150, seed: int = 0, h: int = 768, w: int = 1024, noise=0.0008):
-    """OIII 的細結構跟 Ha 的相關係數 ρ（電離前緣、殼層）；左邊 pure_cut px 是純 Ha（約 15% 面積）。"""
+def _tex(rng, h, w, beta=None):
     from scipy import ndimage
+    if beta is None:
+        t = ndimage.gaussian_filter(rng.normal(0, 1, (h, w)), 4)
+    else:
+        k = np.hypot(np.fft.fftfreq(h)[:, None], np.fft.fftfreq(w)[None])
+        k[0, 0] = 1
+        f = np.fft.fft2(rng.normal(0, 1, (h, w))) * k ** (-beta / 2)
+        f[0, 0] = 0
+        t = ndimage.gaussian_filter(np.real(np.fft.ifft2(f)), 1.0)
+    return t / t.std()
+
+
+def _nebula(rho=0.6, pure_cut=150, seed=0, beta=None, shell=False, o_floor=0.0, h=768, w=1024):
+    """(Ha, OIII)。OIII 細結構跟 Ha 的相關 ρ；左邊 pure_cut px 是純 Ha；shell：OIII 內殼、Ha 外殼；o_floor：OIII/Ha 最低值。"""
     rng = np.random.default_rng(seed)
     yy, xx = np.mgrid[0:h, 0:w].astype(float)
-
-    def tex():
-        t = ndimage.gaussian_filter(rng.normal(0, 1, (h, w)), 4)
-        return t / t.std()
-    th, ti = tex(), tex()
+    th, ti = _tex(rng, h, w, beta), _tex(rng, h, w, beta)
     to = rho * th + np.sqrt(1 - rho ** 2) * ti
-    ha = 0.25 * np.exp(-(((xx - 400) / 300) ** 2 + ((yy - 380) / 260) ** 2)) * np.clip(1 + 0.35 * th, 0.05, None)
-    o3 = (0.10 * np.exp(-(((xx - 500) / 320) ** 2 + ((yy - 400) / 200) ** 2)) * (xx > pure_cut)
-          * np.clip(1 + 0.35 * to, 0.05, None))
+    if shell:
+        r = np.hypot(xx - 560, yy - 384)
+        ha = 0.25 * np.exp(-0.5 * ((r - 300) / 45) ** 2) + 0.05 * np.exp(-(r / 400) ** 2)
+        o3 = 0.12 * np.exp(-0.5 * ((r - 240) / 40) ** 2) * (xx > pure_cut)
+    else:
+        ha = 0.25 * np.exp(-(((xx - 400) / 300) ** 2 + ((yy - 380) / 260) ** 2))
+        o3 = 0.10 * np.exp(-(((xx - 500) / 320) ** 2 + ((yy - 400) / 200) ** 2)) * (xx > pure_cut)
+    ha = ha * np.clip(1 + 0.35 * th, 0.05, None)
+    o3 = o3 * np.clip(1 + 0.35 * to, 0.05, None)
+    if o_floor:
+        o3 = np.maximum(o3, o_floor * ha)
+    return ha, o3
+
+
+def _master(ha, o3, noise=0.0008, gradient=0.0, seed=1):
+    rng = np.random.default_rng(seed)
+    h, w = ha.shape
+    yy, xx = np.mgrid[0:h, 0:w] / np.array([h, w])[:, None, None]
     m = db.response(QE).matrix
-    img = m[:, 0, None, None] * ha + m[:, 1, None, None] * o3 + 0.02 + rng.normal(0, noise, (3, h, w))
-    return img.astype(np.float32), ha, o3
+    img = m[:, 0, None, None] * ha + m[:, 1, None, None] * o3 + 0.02
+    if gradient:
+        img = img + gradient * np.array([1.0, 0.6, 1.4])[:, None, None] * (xx + 0.5 * yy ** 2)[None]
+    return (img + rng.normal(0, noise, img.shape)).astype(np.float32)
 
 
-def _hp_bins(img, k=4, r=7):
-    from scipy import ndimage
-    c, h, w = img.shape
-    b = img[:, :h // k * k, :w // k * k].reshape(c, h // k, k, w // k, k).mean((2, 4))
-    hp = b - np.stack([ndimage.uniform_filter(x, r) for x in b])
-    noise = np.sqrt(sum((1.4826 * np.median(np.abs(np.diff(x, axis=1))) / np.sqrt(2) / k) ** 2 for x in img))
-    return hp, noise
+def _self_cal(img, valid=None):
+    st = db.structure_tail(db.highpass_bins(img, valid))
+    return (float(np.abs(st["ha_dir"] - TRUE_HA).max()) if st.get("ok") else float("nan")), st
 
 
 @pytest.fixture(scope="module")
 def rho_table():
     out = {}
-    want = db.response(QE).directions()[:, 0]
     for rho in (0.0, 0.3, 0.6, 0.9):
-        img, ha, o3 = _correlated_scene(rho)
-        hp, noise = _hp_bins(img)
+        img = _master(*_nebula(rho))
+        hp = db.highpass_bins(img)
+        st = db.structure_tail(hp)
         v = hp.reshape(3, -1).T
-        mode = db.structure_mode(v[np.linalg.norm(v, axis=1) > 6 * noise])
-        tail = db.structure_tail(hp, noise)
+        v = v[np.isfinite(v).all(axis=1)]
+        mode = db.structure_mode(v[np.linalg.norm(v, axis=1) > 6 * np.sqrt(3) * st["noise"]])
         m = db.crosstalk_metrics(*db.unmix(img - 0.02, db.response(QE))[:2], snr_min=20)
-        out[rho] = {"mode": float(np.abs(mode["ha_dir"] - want).max()),
-                    "tail": float(np.abs(tail["ha_dir"] - want).max()),
-                    "hp_slope": m["hp_slope"], "hp_corr": m["hp_corr"], "env_slope": m["env_slope"]}
-    print("\nρ    峰值法偏差  分區法偏差  高通斜率  高通相關  下包絡斜率（矩陣正確、純 Ha 約 15%）")
-    for rho, r in out.items():
-        print(f"{rho:.1f}  {r['mode']:.4f}      {r['tail']:.4f}      {r['hp_slope']:+.3f}    {r['hp_corr']:+.3f}    "
-              f"{r['env_slope']:+.3f}")
+        out[rho] = {"mode": float(np.abs(mode["ha_dir"] - TRUE_HA).max()),
+                    "tail": float(np.abs(st["ha_dir"] - TRUE_HA).max()),
+                    "hp_slope": m["hp_slope"], "env_slope": m["env_slope"]}
     return out
 
 
 def test_self_calibration_robust_to_correlated_structure(rho_table):
-    """取峰值的 structure_mode 在 ρ 大時跑到混合方向；分區、只用一維的塊、取 R 端那團的 structure_tail 不會。"""
     for rho, r in rho_table.items():
         assert r["tail"] < 0.01, rho
-    assert rho_table[0.9]["mode"] > 0.05            # 峰值法的盲點（留著當紀錄：改方法的原因）
+    assert rho_table[0.9]["mode"] > 0.05            # 峰值法的盲點（改方法的原因）
 
 
 def test_metrics_nonzero_with_correct_matrix(rho_table):
-    """矩陣完全正確時：高通相關隨 ρ 變大（不是 0，只有跟單色答案比才有意義）；純 Ha 只在部分亮度時
-    下包絡斜率是正的（正斜率不能直接當成「低估」）。"""
+    """矩陣正確時：高通斜率隨 ρ 變大；純 Ha 只在部分亮度時下包絡斜率是正的。"""
     slopes = [rho_table[r]["hp_slope"] for r in (0.0, 0.3, 0.6, 0.9)]
     assert abs(slopes[0]) < 0.03 and all(b > a for a, b in zip(slopes, slopes[1:]))
     assert all(rho_table[r]["env_slope"] > 0.05 for r in rho_table)
+
+
+HOLDOUT = [(dict(beta=2.2), {}), (dict(beta=3.0), {}), (dict(shell=True, pure_cut=300), {}),
+           ({}, dict(gradient=0.05)), ({}, dict(noise=0.0016)),
+           (dict(shell=True, beta=3.0, pure_cut=300), dict(noise=0.0016, gradient=0.05))]
+
+
+def test_self_calibration_holdout():
+    """留出（定版後才跑）：中位數 < 0.005；最大值照實測（非 CFA 0.0136）訂，是現況不是目標。"""
+    devs = np.array([_self_cal(_master(*_nebula(seed=s, **kw), seed=s, **ex))[0]
+                     for s in (201, 202, 203) for kw, ex in HOLDOUT])
+    assert np.isfinite(devs).all() and np.median(devs) < 0.005 and devs.max() < 0.02
+
+
+def test_no_pure_ha_is_biased_and_falls_back_to_curve():
+    """沒有純 Ha（OIII/Ha ≥ 0.05）：自我校準往 OIII 偏、看不出來 → 有 QE 曲線一定用曲線。"""
+    d, st = _self_cal(_master(*_nebula(0.6, pure_cut=-1, o_floor=0.05)))
+    assert st["ok"] and d > 0.01 and st["ha_dir"][0] < TRUE_HA[0]
+    chosen, why = db.choose_ha_direction(st, db.response(QE))
+    assert np.allclose(chosen, TRUE_HA) and why.startswith("QE 曲線")
+    assert "未驗證" in db.choose_ha_direction(st, None)[1]
+    assert db.choose_ha_direction({"ok": False, "reason": "x"}, None)[0] is None
+
+
+def test_combine_targets_takes_reddest():
+    res = [{"ok": True, "ha_dir": np.array([0.83, 0.11, 0.06])}, {"ok": True, "ha_dir": np.array([0.851, 0.106, 0.043])},
+           {"ok": False}, {"ok": True, "ha_dir": np.array([0.845, 0.108, 0.047])}]
+    out = db.combine_targets(res)
+    assert out["index"] == 1 and out["n"] == 3 and abs(out["gap_to_next"] - 0.006) < 1e-9
+
+
+def _cfa_master(ha, o3, fwhm=(2.86, 2.6, 2.6), lateral=(0.3, 0.0, -0.2), n_stars=400, noise=0.0008, seed=3):
+    """彩色相機：各色版的 PSF（R 寬 10%）與橫向色差 → RGGB 馬賽克 → 加噪聲 → Photons 的 bilinear
+    （v0.4.1 與 halow-gpu 分支的 bilinear 一樣）→ Studio 開檔的 align_channels（三次內插）。回傳 (影像, 星點以外)。"""
+    from apu_photons import debayer
+    from scipy import ndimage
+
+    from apu_astro.studio import psf as spsf
+    rng = np.random.default_rng(seed)
+    h, w = ha.shape
+    m = db.response(QE).matrix
+    sy, sx = rng.uniform(10, h - 10, n_stars), rng.uniform(10, w - 10, n_stars)
+    amp = 10 ** rng.uniform(-1.3, 0.0, n_stars)
+    cont = 0.6 * m[:, 0] + 0.4 * m[:, 1]
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    cy, cx = h / 2, w / 2
+    rad = np.maximum(np.hypot(yy - cy, xx - cx), 1)
+    srad = np.maximum(np.hypot(sy - cy, sx - cx), 1)
+    planes = []
+    for c in range(3):
+        k = lateral[c] * rad / np.hypot(cy, cx)
+        img = ndimage.map_coordinates((m[c, 0] * ha + m[c, 1] * o3).astype(np.float32),
+                                      [yy - (yy - cy) / rad * k, xx - (xx - cx) / rad * k], order=3, mode="nearest")
+        star = np.zeros((h, w), np.float32)
+        sk = lateral[c] * srad / np.hypot(cy, cx)
+        for y, x, a in zip(sy + (sy - cy) / srad * sk, sx + (sx - cx) / srad * sk, amp):
+            y0, x0 = int(y) - 12, int(x) - 12
+            star[y0:y0 + 25, x0:x0 + 25] += a * cont[c] * np.exp(
+                -((yy[y0:y0 + 25, x0:x0 + 25] - y) ** 2 + (xx[y0:y0 + 25, x0:x0 + 25] - x) ** 2)
+                / (2 * (fwhm[c] / 2.3548) ** 2))
+        planes.append(ndimage.gaussian_filter(img, fwhm[c] / 2.3548) + star + 0.02)
+    planes = np.stack(planes)
+    cfa = np.empty((h, w), np.float32)
+    cfa[0::2, 0::2] = planes[0, 0::2, 0::2]
+    cfa[0::2, 1::2] = planes[1, 0::2, 1::2]
+    cfa[1::2, 0::2] = planes[1, 1::2, 0::2]
+    cfa[1::2, 1::2] = planes[2, 1::2, 1::2]
+    cfa = cfa + rng.normal(0, 2 * noise, cfa.shape).astype(np.float32)
+    out, _info = spsf.align_channels(debayer.bilinear(cfa, "RGGB"))
+    mask = np.zeros((h, w), bool)
+    for y, x, a in zip(sy, sx, amp):
+        r = int(4 * max(fwhm) * (1 + 0.5 * np.log10(a / 0.05 + 1)))
+        mask[max(0, int(y) - r):int(y) + r + 1, max(0, int(x) - r):int(x) + r + 1] = True
+    return out.astype(np.float32), ~mask
+
+
+@pytest.mark.parametrize("rho", [0.0, 0.6, 0.9])
+def test_self_calibration_cfa(rho):
+    """彩色相機（RGGB＋bilinear＋R 的 PSF 寬 10%＋align_channels）、高斯紋理、純 Ha 15%：偏差 < 0.01。
+    已知弱點不在這裡測：CFA 下陡的紋理（k^-3）留出時偏到 0.058 或沒有結果（見 structure_tail 的說明）。"""
+    img, valid = _cfa_master(*_nebula(rho, seed=11))
+    d, _st = _self_cal(img, valid)
+    assert d < 0.01, d

@@ -441,31 +441,24 @@ def main() -> int:
     # ---- (c) 自我校準
     log("\n## (c) 自我校準：只用雙峰資料估 Ha 欄方向")
     tojson = lambda d: {k_: (v_.tolist() if isinstance(v_, np.ndarray) else v_) for k_, v_ in d.items()}  # noqa: E731
-    # 高通後的分箱（天空、光害梯度、各色版偏移都被拿掉，不用先扣背景）
-    kb = a.struct_bin
-    sb4 = [binned(dual[i], ok, kb) for i in range(3)]
-    use4 = sb4[0][1] >= 0.8
-    wsum = ndimage.uniform_filter(use4.astype(float), 7)
-    hp = np.stack([b - ndimage.uniform_filter(np.where(use4, b, 0), 7) / np.maximum(wsum, 1e-6) for b, _f in sb4])
-    good_hp = use4 & (wsum > 0.8)
-    hp[:, ~good_hp] = np.nan
-    # 噪聲：相鄰像素差（白噪聲近似）換到分箱。星雲佈滿畫面時，高通值本身的 MAD 主要是結構，不能當噪聲
-    pair = ok[:, :-1] & ok[:, 1:]
-    hp_noise = float(np.sqrt(sum((robust_sigma(np.diff(dual[i], axis=1)[pair][::5]) / np.sqrt(2) / kb) ** 2
-                                 for i in range(3))))
-    st = db.structure_tail(hp, hp_noise)
+    # 高通後的分箱（天空、光害梯度、各色版偏移都被拿掉，不用先扣背景）；噪聲由每塊的第三奇異值估（平面外的純噪聲）
+    hp = db.highpass_bins(dual, ok, a.struct_bin)
+    st = db.structure_tail(hp)
     summary["self_calibration"] = {"tail": tojson(st)}
     if st.get("ok"):
-        log(f"- **分區法（主要）**：Ha 欄方向 {fmt3(st['ha_dir'])}（{st['tiles']} 個一維的塊、用了 {st['used']} 個；"
-            f"用到的塊 R 比例的離散 {st['spread']:.4f}）")
+        log(f"- **分區法**：Ha 欄方向 {fmt3(st['ha_dir'])}（{st['tiles']}/{st['blocks']} 個一維的塊、用了 {st['used']} 個；"
+            f"離散 chi {st['chi']:.2f}，只當參考）")
         log(f"  - 跟 (b) 實測的差 {fmt3(st['ha_dir'] - md[:, 0])}")
         if curve is not None:
             log(f"  - 跟曲線的差 {fmt3(st['ha_dir'] - curve.directions()[:, 0])}")
     else:
         log(f"- 分區法：沒有結果（{st.get('reason', '')}，一維的塊 {st.get('tiles')} 個）")
+    chosen, why = db.choose_ha_direction(st, curve, md[:, 0])
+    log(f"- 採用的 Ha 欄：{why}")
     # 對照一：方向分布的峰值（Ha、OIII 細結構相關、純 Ha 區小時會跑到混合方向）
-    v = hp[:, good_hp].T
-    sm = db.structure_mode(v[np.linalg.norm(v, axis=1) > a.struct_snr * hp_noise])
+    v = hp.reshape(3, -1).T
+    v = v[np.isfinite(v).all(axis=1)]
+    sm = db.structure_mode(v[np.linalg.norm(v, axis=1) > a.struct_snr * st.get("noise", np.inf) * np.sqrt(3)])
     summary["self_calibration"]["mode"] = tojson(sm)
     if sm.get("ok"):
         line = f"- 峰值法（對照）：Ha 欄方向 {fmt3(sm['ha_dir'])}，跟 (b) 差 {fmt3(sm['ha_dir'] - md[:, 0])}"
@@ -479,8 +472,9 @@ def main() -> int:
     if ce.get("ok"):
         log(f"- 錐的邊緣（對照）：Ha 欄方向 {fmt3(ce['ha_dir'])}，跟 (b) 差 {fmt3(ce['ha_dir'] - md[:, 0])}"
             f"（邊緣附近 {ce['n_edge']} 個分箱）")
-    log("- 適用條件：分區法要畫面裡有純 Ha 的區域（合成測試：純 Ha 約 6% 面積、Ha／OIII 細結構相關 ρ 0～0.9 時"
-        "偏差 ≤0.009）；假設 OIII 與 Ha 的細結構不是系統性反相關。峰值法在 ρ≥0.6、純 Ha 15% 時偏 0.17～0.22。"
+    log("- 適用條件：分區法要畫面裡有純 Ha 的區域。合成測試（沒看過的種子）中位數偏差 0.002～0.003，但尾巴不穩"
+        "（CFA＋陡紋理 0.058、殼層＋陡紋理＋2 倍噪聲＋梯度 0.037）；**沒有純 Ha 區時偏 0.012～0.045，而且看不出來**。"
+        "所以只當檢查，有實測矩陣或 QE 曲線時用它們。峰值法在 ρ≥0.6、純 Ha 15% 時偏 0.17～0.22。"
         "OIII 欄沒有純 OIII 的區域，量不到")
 
     # ---- 噪聲放大（實測）
