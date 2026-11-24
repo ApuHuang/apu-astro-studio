@@ -258,5 +258,5 @@ def test_auto_region_when_zoomed_in(app, window, tmp_path):
     page.image.fit()
     pump(app, 5, lambda: page.chain.region is None)
     assert page.chain.region is None and not page._region_auto
-    if page._job:
-        page._job.cancelled.set()
+    page.close_page()          # 取消並等背景工作（AI 推論）結束，不留到下一項測試
+    assert page.wait_idle(0)

@@ -13,6 +13,7 @@ guard＝推論時再做一次高通（舊模型用；現在的模型已經內建
 
 from __future__ import annotations
 
+import atexit
 import json
 import math
 import threading
@@ -31,6 +32,9 @@ GUARD_SIGMA = 3.0
 _session = None
 _session_rgb = None
 _session_lock = threading.Lock()
+# DirectML 不支援同一個 session 同時被兩條執行緒 run（會當掉，segfault）。後製頁取消舊工作時不等它結束就開新的，
+# 舊的那條還在跑目前這一塊；所以所有推論都排隊經過這把鎖（每塊之間會 ctx.check，取消的最多再跑完一塊）。
+_run_lock = threading.Lock()
 
 
 def available() -> bool:
@@ -47,6 +51,25 @@ def _open(path: Path):
     opts.log_severity_level = 3
     providers = [p for p in ("DmlExecutionProvider", "CPUExecutionProvider") if p in ort.get_available_providers()]
     return ort.InferenceSession(str(path), opts, providers=providers)
+
+
+def _run(sess, feeds: dict) -> np.ndarray:
+    """跑一次推論，回傳第一個輸出。一律經過 _run_lock（見上）。"""
+    with _run_lock:
+        return sess.run(None, feeds)[0]
+
+
+def _release() -> None:
+    """程式結束時先放掉 session（等進行中的推論跑完）：留到直譯器收尾的垃圾回收才釋放的話，
+    DirectML 那時可能已經在拆，偶爾 access violation。"""
+    global _session, _session_rgb, _session_inpaint
+    with _run_lock, _session_lock:
+        _session = _session_rgb = _session_inpaint = None
+    import gc
+    gc.collect()
+
+
+atexit.register(_release)
 
 
 def session():
@@ -116,7 +139,7 @@ def inpaint_planes(planes: np.ndarray, mask: np.ndarray, base: np.ndarray, ctx: 
         if ph or pw:
             bx = np.pad(bx, ((0, ph), (0, pw)), mode="reflect")
             bm = np.pad(bm, ((0, ph), (0, pw)), mode="constant")
-        res = sess.run(None, {"x": bx[None, None], "mask": bm[None, None]})[0][0, 0]
+        res = _run(sess, {"x": bx[None, None], "mask": bm[None, None]})[0, 0]
         th, tw = min(tile, h - yy), min(tile, w - xx)
         y[yy:yy + th, xx:xx + tw] = res[yy - y0:yy - y0 + th, xx - x0:xx - x0 + tw]
         if ctx is not None:
@@ -360,7 +383,7 @@ def denoise_rgb(x: np.ndarray, ctx: Ctx | None = None, tile: int = 640, pad: int
             ph, pw = (-block.shape[1]) % 8, (-block.shape[2]) % 8
             if ph or pw:
                 block = np.pad(block, ((0, 0), (0, ph), (0, pw)), mode="reflect")
-            res = sess.run(None, {"x": block[None]})[0][0]
+            res = _run(sess, {"x": block[None]})[0]
             th, tw = min(tile, h - y), min(tile, w - xx)
             out[:, y:y + th, xx:xx + tw] = res[:, y - y0:y - y0 + th, xx - x0:xx - x0 + tw]
             done += 1
@@ -387,7 +410,7 @@ def denoise_plane(x: np.ndarray, ctx: Ctx | None = None, tile: int = 640, pad: i
             ph, pw = (-block.shape[0]) % 8, (-block.shape[1]) % 8
             if ph or pw:
                 block = np.pad(block, ((0, ph), (0, pw)), mode="reflect")
-            res = sess.run(None, {"x": block[None, None]})[0][0, 0]
+            res = _run(sess, {"x": block[None, None]})[0, 0]
             th, tw = min(tile, h - y), min(tile, w - xx)
             out[y:y + th, xx:xx + tw] = res[y - y0:y - y0 + th, xx - x0:xx - x0 + tw]
     if guard:
