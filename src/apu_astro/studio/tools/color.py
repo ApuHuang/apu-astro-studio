@@ -16,14 +16,54 @@ from . import T, Ctx, Tool, choice, register, section, slider, special, toggle
 
 # ---------------------------------------------------------------------- 校色
 
+LOCUS_MIN_STARS = 40      # 色軌模式：量到的星少於這個就退回依星點顏色
+# 跟星表校色的參考對照（tools/validate_locus_ref.py，16 組同一張圖校色前後的配對，2026-11-24）：
+# - 色偏軸：雙峰（色軌方向 ≥ 80°）色軌跟參考差 ±0.01 mag，不修；寬頻與三峰色軌固定多修 0.05～0.10 mag
+#   （7 張中位數 0.072，離散 0.03；參考的白點比 G2V 暖，寬譜帶下帶出一點色偏軸的分量）
+# - 色溫軸：寬頻「依星點顏色」固定少修 0.22 mag（3 張，離散 0.02）；三峰、雙峰的差太散（離散 0.09），不修
+LOCUS_TINT_BIAS = 0.072   # 色軌方向 < LOCUS_DUAL_ANGLE 時，色偏軸少修這麼多
+LOCUS_DUAL_ANGLE = 80.0
+LOCUS_TEMP_BIAS = {"broadband": 0.217}   # 依濾鏡（locus.classify_angle）在色溫軸多修這麼多
+
+
+def locus_gains(whole: np.ndarray, star_gains) -> dict:
+    """色軌模式的倍率：色偏軸（垂直色軌，綠↔洋紅）用恆星色軌量（studio/locus.py，每張自己量得到），
+    色溫軸（沿色軌，藍↔黃）用「依星點顏色」的結果（色軌量不到色溫）；兩軸各加上跟星表校色參考對照出的
+    固定修正（LOCUS_TINT_BIAS、LOCUS_TEMP_BIAS）。倍率跟依星點顏色一樣正規化成平均 1。
+    回傳 {"gains", "tint", "stars_tint", "angle", "n", "kind"}；量不到時 gains 為 None。"""
+    from .. import locus
+    try:
+        b = locus.balance(whole)
+    except Exception:  # noqa: BLE001  找不到星之類
+        return {"gains": None, "n": 0}
+    loc = b.locus
+    if loc.n < LOCUS_MIN_STARS:
+        return {"gains": None, "n": int(loc.n)}
+    d_stars = np.array(locus.gains_to_delta(star_gains))
+    ang = locus.locus_angle(loc)
+    kind = locus.classify_angle(ang, 0.0)
+    tint = float(b.tint) - (LOCUS_TINT_BIAS if ang < LOCUS_DUAL_ANGLE else 0.0)
+    along = float(d_stars @ loc.direction) + LOCUS_TEMP_BIAS.get(kind, 0.0)
+    delta = tint * loc.normal + along * loc.direction
+    g = np.array(locus.delta_to_gains(*delta))
+    g /= g.mean()
+    return {"gains": tuple(float(v) for v in g), "tint": tint, "tint_raw": float(b.tint),
+            "stars_tint": float(d_stars @ loc.normal), "along": along, "angle": ang, "n": int(loc.n), "kind": kind,
+            "scatter": float(loc.scatter)}
+
+
 
 class ColorCalibration(Tool):
     kind = "color_cal"
     cost = "cheap"
     title = T("校色", "Color Calibration")
-    help = T("背景中性化：讓天空三色一樣。白平衡：用很多顆星的平均顏色校正（近似星表校色的結果）。窄帶合成通常不做。",
+    help = T("背景中性化：讓天空三色一樣。白平衡：用很多顆星的平均顏色校正（近似星表校色的結果）。"
+             "色軌（實驗）：綠↔洋紅的色偏改用恆星排成的直線量（不受星雲、星場平均顏色影響），藍↔黃照依星點顏色。"
+             "窄帶合成通常不做。",
              "Background neutralization makes the sky neutral. White balance uses the average colour of many stars "
-             "(close to catalogue-based calibration). Usually skipped for narrowband.")
+             "(close to catalogue-based calibration). Stellar locus (experimental): the green–magenta tint comes from "
+             "the line the stars form (independent of nebulae and the field's average star colour); blue–yellow "
+             "still from star colours. Usually skipped for narrowband.")
     phase = "linear"
     icon = "color"
     maskable = False
@@ -36,9 +76,10 @@ class ColorCalibration(Tool):
         return [
             toggle("neutralize", T("背景中性化", "Neutralize background")),
             choice("balance", T("白平衡", "White balance"), [("stars", T("依星點顏色", "From star colours")),
+                                                           ("locus", T("色軌（實驗）", "Stellar locus (exp.)")),
                                                            ("none", T("不做", "None"))]),
             slider("strength", T("白平衡強度", "Balance strength"), 0, 1, 0.05, "{:.0%}",
-                   show=lambda p: p.get("balance") == "stars"),
+                   show=lambda p: p.get("balance") in ("stars", "locus")),
         ]
 
     def apply(self, img: np.ndarray, params: dict, ctx: Ctx, linear: bool) -> np.ndarray:
@@ -51,10 +92,17 @@ class ColorCalibration(Tool):
         scale = ctx.whole_scale
         lay = ctx.layer
         gains = None
-        if params.get("balance", "stars") == "stars":
+        mode = params.get("balance", "stars")
+        if mode in ("stars", "locus"):
             bal = ctx.stat(("balance", lay), lambda: papi.measure_balance(whole))
+            base = bal.gains
+            if mode == "locus":
+                info = ctx.stat(("locus_balance", lay), lambda: locus_gains(whole, bal.gains))
+                ctx.view["locus"] = info
+                if info.get("gains") is not None:
+                    base = info["gains"]
             k = float(params.get("strength", 1.0))
-            gains = tuple(1 + (g - 1) * k for g in bal.gains)
+            gains = tuple(1 + (g - 1) * k for g in base)
             ctx.view["gains"] = gains
             noise = ctx.stat(("noise", lay), lambda: papi.measure_stretch_noise(whole, scale))
             wtops = [float(c.max()) for c in whole]
@@ -84,6 +132,29 @@ class ColorCalibration(Tool):
                 ctx.put(("neutral_sky_last", lay), sky)
             out = out - (sky - sky.mean())[:, None, None]
         return out.astype(np.float32)
+
+    def run(self, state, params, layer, mask, ctx):
+        out = super().run(state, params, layer, mask, ctx)
+        info = ctx.view.get("locus") if params.get("balance") == "locus" else None
+        if info is not None:
+            if info.get("gains") is None:
+                out.warnings.append(T(f"色軌只量到 {info.get('n', 0)} 顆星（至少 {LOCUS_MIN_STARS}），改用依星點顏色",
+                                      f"Only {info.get('n', 0)} stars for the stellar locus; using star colours"))
+            elif info.get("kind") == "dualband":
+                out.warnings.append(T("星色看起來是雙峰濾鏡拍的：白平衡在雙峰下沒有標準答案，色軌的色偏只當參考",
+                                      "Looks like a dual-band filter: white balance has no reference here"))
+        # 白平衡紀錄：往下傳（State.notes），出圖時寫進 FITS 標頭（export.wb_cards）
+        gains = ctx.view.get("gains")
+        mode = params.get("balance", "stars")
+        wb = {"source": mode if gains is not None else "none", "gains": gains}
+        if mode == "locus" and info is not None:
+            if info.get("gains") is None:
+                wb["source"] = "stars"                  # 量不到色軌，退回依星點顏色
+            else:
+                wb.update(tint=info["tint"], profile=info["kind"], residual=info["scatter"])
+        for name in self.target_layers(state, layer):
+            out.notes.setdefault(name, {})["wb"] = wb
+        return out
 
 
 def _apply_gains(image: np.ndarray, gains, sky, tops: list[float], scale: float = 1.0,

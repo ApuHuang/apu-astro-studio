@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QFileDialog, QFormLayout, QGr
 
 from .. import icons
 from ..settings import load_settings, save_settings
-from ..studio import backend, chain as ch, export, masks, ops, presets
+from ..studio import backend, chain as ch, export, masks, ops, presets, tips
 from ..studio import tools as tools_mod
 from ..studio.tools import T, Cancelled, RegionOutside
 from ..theme import D
@@ -32,7 +32,7 @@ from ..ui.curves import CurveEditor
 from ..ui.histogram import Histogram
 from ..ui.imageview import ImageView
 from ..ui.var import Var
-from ..ui.widgets import (Hero, InfoButton, MetricRow, PanelGroup, ParameterSlider, ParameterToggle, Segmented,
+from ..ui.widgets import (Hero, InfoButton, side_splitter, MetricRow, PanelGroup, ParameterSlider, ParameterToggle, Segmented,
                           button, delayed, error, hline, label)
 from ..ui.worker import Bridge, run_thread
 from .base import Page
@@ -80,6 +80,7 @@ class StudioPage(Page):
         self.expanded: set[int] = set()
         self.loading = False
         self._job: _Job | None = None
+        self._threads: list[threading.Thread] = []   # 還在跑的背景工作（關頁面時要等它們結束）
         self._gen = 0
         self._busy_since = 0.0
         self._last: dict[str, ch.Result] = {}
@@ -166,7 +167,6 @@ class StudioPage(Page):
         self.center = center
 
         self.inspector = QScrollArea()
-        self.inspector.setFixedWidth(D.panel_width + 16)
         self.inspector.setWidgetResizable(True)
         self.inspector.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.inspector.setStyleSheet(f"QScrollArea {{ background: {D.chrome}; border: none; "
@@ -175,9 +175,8 @@ class StudioPage(Page):
         h = QHBoxLayout(body)
         h.setContentsMargins(0, 0, 0, 0)
         h.setSpacing(0)
-        h.addWidget(self.steps_panel)
-        h.addWidget(center, 1)
-        h.addWidget(self.inspector)
+        # 左邊步驟清單、右側面板都可以拖曳調整寬度（英文版字比較長會切字）
+        h.addWidget(side_splitter(center, self.inspector, "process", D.panel_width + 16, self.steps_panel, 250), 1)
         ui = self.layout([self.layer_seg, self.view_seg],
                          [self.region_btn, self.settings_btn, self.open_btn, self.project_btn, self.export_btn],
                          body, None)
@@ -204,6 +203,21 @@ class StudioPage(Page):
     def close_page(self) -> None:
         if self._job is not None:
             self._job.cancelled.set()
+        # 等背景工作結束：取消只在每塊之間生效，AI 推論可能還在跑；
+        # 不等的話視窗／程式關掉時推論還在用 DirectML，會當掉
+        self.wait_idle(30.0)
+
+    def _spawn(self, fn, name: str) -> None:
+        self._threads = [t for t in self._threads if t.is_alive()]
+        self._threads.append(run_thread(fn, name))
+
+    def wait_idle(self, timeout: float = 30.0) -> bool:
+        """等所有背景工作結束（最多 timeout 秒）；都結束了回傳 True。結果的事件還在佇列裡，要再處理事件才會收到。"""
+        end = time.time() + timeout
+        for t in list(self._threads):
+            t.join(max(0.0, end - time.time()))
+        self._threads = [t for t in self._threads if t.is_alive()]
+        return not self._threads
 
     def ask_open(self) -> None:
         start = str(self.chain.source.paths[0].parent) if self.chain.source else load_settings().get("studio_dir", "")
@@ -249,7 +263,7 @@ class StudioPage(Page):
             except Exception as exc:  # noqa: BLE001
                 post(("error", -1, f"{exc}\n\n{traceback.format_exc()[-1200:]}"))
 
-        run_thread(work, "studio-open")
+        self._spawn(work, "studio-open")
 
     def _loaded(self, src: ch.Source, steps: list | None, meta: dict | None = None) -> None:
         self.loading = False
@@ -285,6 +299,48 @@ class StudioPage(Page):
         self.set_status(lambda: str(T(f"已開啟：{shape[-1]} × {shape[-2]}（{kind}），先用縮小的影像處理…",
                                       f"Opened {shape[-1]} × {shape[-2]} ({kind}); processing a preview…")), 0.0)
         self._request("quick")
+        self._detect_filter(src)
+
+    # ------------------------------------------------------------------ 認濾鏡（只提示，不改步驟）
+
+    FILTER_LABEL = {"broadband": T("寬頻", "broadband"), "triband": T("三峰濾鏡", "tri-band"),
+                    "dualband": T("雙峰濾鏡", "dual-band")}
+
+    def _detect_filter(self, src: ch.Source) -> None:
+        """彩色相機的單張 master：背景量色軌方向猜濾鏡（縮小 2 倍，3～6 秒）。多張單色合成的本來就知道是什麼。"""
+        if not src.color or src.compose or src.filter_guess is not None:
+            return
+        post = self.bridge.post
+
+        def work() -> None:
+            from ..studio import locus
+            try:
+                guess = locus.detect_filter(src.image)
+            except Exception:  # noqa: BLE001  猜不到就算了，不影響其他功能
+                return
+            post(("filter", src, guess))
+
+        self._spawn(work, "studio-filter")
+
+    def _filter_found(self, src: ch.Source, guess) -> None:
+        src.filter_guess = guess
+        if src is not self.chain.source:
+            return
+        self._fill_steps()
+        self._filter_hint(src)
+
+    def _filter_hint(self, src: ch.Source, tries: int = 0) -> None:
+        """雙峰、而且還沒加雙峰分離：左下角提示一次（不改步驟）。等第一張預覽出來才顯示，不然還沒看到就消失了。"""
+        if src is not self.chain.source or src.filter_guess is None or src.filter_guess.kind != "dualband":
+            return
+        if any(s.kind == "dualband" for s in self.chain.steps):
+            return
+        if not self.image.has_image and tries < 240:
+            QTimer.singleShot(500, lambda: self._filter_hint(src, tries + 1))
+            return
+        self.image.set_note(str(T("看起來是雙峰濾鏡拍的：可以在「拉伸前」加「雙峰分離（實驗）」（校色會自動關掉）",
+                                  "Looks like a dual-band filter: try “Dual-band split (experimental)” under "
+                                  "“Before stretch”")), 20000)
 
     def reset_steps(self) -> None:
         src = self.chain.source
@@ -408,6 +464,9 @@ class StudioPage(Page):
         if src is not None:
             h, w = src.image.shape[-2:]
             sub = f"{w}×{h} · " + (str(T("彩色", "Colour")) if src.color else str(T("單色", "Mono")))
+            guess = src.filter_guess
+            if guess is not None and guess.kind in self.FILTER_LABEL:
+                sub += " · " + str(self.FILTER_LABEL[guess.kind])
         warn = {i for i, r in self._step_warnings().items() if r}
         self.steps_panel.set_presets(self.preset, sorted(self._custom_presets()))
         self.steps_panel.set_steps(self.chain.steps, src.title() if src else "", sub, self.selected, warn,
@@ -430,6 +489,11 @@ class StudioPage(Page):
             step.layer = "starless"
         at = self.selected + 1
         self.chain.steps.insert(at, step)
+        if kind == "dualband":
+            # 雙峰分離後是 HOO，後面的校色（依星點顏色白平衡）不適用：關掉（還在清單裡，要的話自己打開）
+            for s in self.chain.steps[at + 1:]:
+                if s.kind == "color_cal":
+                    s.enabled = False
         self.selected = at
         self._structure_changed()
 
@@ -615,7 +679,7 @@ class StudioPage(Page):
             except Exception as exc:  # noqa: BLE001
                 post(("error", -1, str(exc)))
 
-        run_thread(work, "studio-compose")
+        self._spawn(work, "studio-compose")
 
     def _build_step(self, lay: QVBoxLayout, step: ch.Step) -> None:
         tool = tools_mod.get(step.kind)
@@ -741,10 +805,30 @@ class StudioPage(Page):
         var.subscribe(changed)
         return var
 
+    def _tip(self, spec: dict, step: ch.Step) -> str | None:
+        """滑鼠停留說明：效果與反效果（studio/tips.py），沒有的話用控制項自己的 help。"""
+        return self._tip_html(tips.get(step.kind, spec.get("key") or spec["type"]) or spec.get("help"))
+
+    @staticmethod
+    def _tip_html(t) -> str | None:
+        if not t:
+            return None
+        # 包成固定寬度的 rich text：純文字的提示一行到底；只用 <qt> 的話寬度跟螢幕有關，有時擠成很窄
+        import html
+        return ("<table width='340'><tr><td>" + html.escape(str(t)).replace("\n", "<br>")
+                + "</td></tr></table>")
+
     def _control(self, spec: dict, step: ch.Step) -> QWidget | None:
+        w = self._control_widget(spec, step)
+        tip = self._tip(spec, step)
+        if w is not None and tip and not w.toolTip():
+            w.setToolTip(tip)           # 色輪、曲線、筆刷這些特殊控制項：整塊都顯示說明
+        return w
+
+    def _control_widget(self, spec: dict, step: ch.Step) -> QWidget | None:
         t = spec["type"]
         params = step.params
-        tip = str(spec["help"]) if spec.get("help") else None
+        tip = self._tip(spec, step)
         if t == "slider":
             var = self._bind(params, spec["key"])
             fmt = spec["fmt"]
@@ -890,29 +974,36 @@ class StudioPage(Page):
         combo.setCurrentIndex(keys.index(m.get("mode", "all")) if m.get("mode", "all") in keys else 0)
         combo.activated.connect(lambda i: mode.set(combo.itemData(i)))
         g.add(combo)
+        tip = lambda key: self._tip_html(tips.get("mask", key))  # noqa: E731
+        combo.setToolTip(tip("mode"))
         rng = lambda p: p.get("mode") in ("bright", "dark", "range")  # noqa: E731
         for key, title, show in (("lo", T("亮度下限", "From"), rng),
                                  ("hi", T("亮度上限", "To"), lambda p: p.get("mode") == "range")):
-            w = g.add(ParameterSlider(str(title), self._bind(m, key), 0, 1, lambda v: f"{v:.2f}", 0.01))
+            w = g.add(ParameterSlider(str(title), self._bind(m, key), 0, 1, lambda v: f"{v:.2f}", 0.01,
+                                      tooltip=tip(key)))
             self._visibility.append((w, show, m))
         col = lambda p: p.get("mode") == "color"  # noqa: E731
         pick = button(str(T("滴管：在畫面上點顏色", "Eyedropper: click a colour")),
                       on_click=lambda: self._toggle_tool("pick_mask"))
         pick.setIcon(icons.icon("dropper", D.label, 15))
+        pick.setToolTip(tip("pick"))
         g.add(pick)
         self._visibility.append((pick, col, m))
         self._mask_hue_var = self._bind(m, "hue")
         for key, title, lo, hi, fmt, var in (("hue", T("色相", "Hue"), 0, 360, "{:.0f}°", self._mask_hue_var),
                                              ("width", T("範圍", "Range"), 10, 180, "{:.0f}°", None)):
-            w = g.add(ParameterSlider(str(title), var or self._bind(m, key), lo, hi, lambda v, f=fmt: f.format(v), 1))
+            w = g.add(ParameterSlider(str(title), var or self._bind(m, key), lo, hi, lambda v, f=fmt: f.format(v), 1,
+                                      tooltip=tip(key)))
             self._visibility.append((w, col, m))
         brush = button(str(T("在畫面上畫範圍（右鍵擦）", "Paint the area (right-drag erases)")),
                        on_click=lambda: self._toggle_tool("brush_mask"))
         brush.setIcon(icons.icon("brush", D.label, 15))
+        brush.setToolTip(tip("brush"))
         g.add(brush)
         self._visibility.append((brush, lambda p: p.get("mode") == "brush", m))
-        g.add(ParameterSlider(str(T("羽化", "Feather")), self._bind(m, "feather"), 0, 100, lambda v: f"{v:.0f} px", 1))
-        g.add(ParameterToggle(str(T("反轉", "Invert")), self._bind(m, "invert")))
+        g.add(ParameterSlider(str(T("羽化", "Feather")), self._bind(m, "feather"), 0, 100, lambda v: f"{v:.0f} px", 1,
+                              tooltip=tip("feather")))
+        g.add(ParameterToggle(str(T("反轉", "Invert")), self._bind(m, "invert"), tooltip=tip("invert")))
         return g
 
     def _update_visibility(self) -> None:
@@ -1194,7 +1285,7 @@ class StudioPage(Page):
             except Exception:  # noqa: BLE001
                 post(("error", job.gen, traceback.format_exc()))
 
-        run_thread(work, f"studio-{res}")
+        self._spawn(work, f"studio-{res}")
         self._set_busy(res, 0.0)
         if res == "inter":
             return
@@ -1215,6 +1306,8 @@ class StudioPage(Page):
         kind = ev[0]
         if kind == "loaded":
             self._loaded(ev[1], ev[2], ev[3] if len(ev) > 3 else None)
+        elif kind == "filter":
+            self._filter_found(ev[1], ev[2])
         elif kind == "recomposed":
             self.chain.source_changed()
             self.title_changed.emit()
@@ -1537,7 +1630,7 @@ class StudioPage(Page):
                                         lambda f, s: post(("progress", job.gen, f * 0.95, s, "full")))
                 disp = ch.display_of(r.state)
                 lin = ops.planes(r.state.layers.get("main", disp))
-                export.save(disp, path, opts, header, lin)
+                export.save(disp, path, opts, header, lin, export.wb_cards(r.state.notes))
                 post(("result", job.gen, r))
                 post(("exported", path.name))
             except Cancelled:
@@ -1545,7 +1638,7 @@ class StudioPage(Page):
             except Exception:  # noqa: BLE001
                 post(("error", job.gen, traceback.format_exc()))
 
-        run_thread(work, "studio-export")
+        self._spawn(work, "studio-export")
         self.set_status(lambda: str(T(f"出圖中：{path.name}…", f"Exporting {path.name}…")), 0.0)
         self.bridge.event.connect(self._exported_once)
 

@@ -581,12 +581,63 @@ class PanelGroup(QFrame):
         return row
 
 
+PANEL_MAX = 760        # 右側面板最寬（拖曳分隔線調整；英文版字比較長）
+
+
+def side_splitter(content: QWidget, panel: QWidget, key: str, min_width: int, left: QWidget | None = None,
+                  left_min: int = 0) -> QWidget:
+    """（左側面板｜）內容｜右側面板，分隔線可以拖曳調整兩側面板寬度（英文版字比較長會切字）。
+    寬度記在設定檔 panel_widths[key]（右）、panel_widths[key + ".left"]（左）。"""
+    from PySide6.QtWidgets import QSplitter
+    from ..settings import load_settings, save_settings
+    sides = ([(left, key + ".left", left_min)] if left is not None else []) + [(panel, key, min_width)]
+    sp = QSplitter(Qt.Orientation.Horizontal)
+    sp.setObjectName("SideSplitter")
+    sp.setChildrenCollapsible(False)
+    sp.setHandleWidth(5)
+    sp.setStyleSheet(f"QSplitter#SideSplitter::handle {{ background: {D.chrome}; }}"
+                     f"QSplitter#SideSplitter::handle:hover {{ background: {D.separator}; }}")
+    saved = load_settings().get("panel_widths") or {}
+
+    def width_of(k: str, lo: int) -> int:
+        try:
+            return max(lo, min(PANEL_MAX, int(saved.get(k, lo))))
+        except (TypeError, ValueError):
+            return lo
+
+    sizes = []
+    if left is not None:
+        left.setMinimumWidth(left_min)
+        left.setMaximumWidth(PANEL_MAX)
+        sp.addWidget(left)
+        sp.setStretchFactor(0, 0)
+        sizes.append(width_of(key + ".left", left_min))
+    sp.addWidget(content)
+    sp.setStretchFactor(sp.indexOf(content), 1)
+    sizes.append(10000)
+    panel.setMinimumWidth(min_width)
+    panel.setMaximumWidth(PANEL_MAX)
+    sp.addWidget(panel)
+    sp.setStretchFactor(sp.indexOf(panel), 0)
+    sizes.append(width_of(key, min_width))
+    sp.setSizes(sizes)
+
+    def moved(_pos: int, _index: int) -> None:
+        widths = dict(load_settings().get("panel_widths") or {})
+        for w, k, _lo in sides:
+            widths[k] = int(sp.sizes()[sp.indexOf(w)])
+        save_settings(panel_widths=widths)
+
+    sp.splitterMoved.connect(moved)
+    return sp
+
+
 class Inspector(QScrollArea):
-    """右側面板：一疊 PanelGroup，放不下就捲動。"""
+    """右側面板：一疊 PanelGroup，放不下就捲動。寬度由 side_splitter 管（可以拖曳）。"""
 
     def __init__(self) -> None:
         super().__init__()
-        self.setFixedWidth(D.panel_width)
+        self.setMinimumWidth(D.panel_width)
         self.setWidgetResizable(True)
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)

@@ -13,7 +13,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QHBoxLayout, QStackedWidget, QVBoxLayout, QWidget
 
 from ..theme import D
-from ..ui.widgets import Inspector, PanelGroup
+from ..ui.widgets import Inspector, PanelGroup, side_splitter
 
 if TYPE_CHECKING:
     from ..window import MainWindow
@@ -102,8 +102,7 @@ class Page(QWidget):
         """右側面板的一組，收合狀態記在整合版的設定裡。"""
         return PanelGroup(f"{self.key}.{key}", title, info, self.shell.panel_state, self.shell.save_panel)
 
-    @staticmethod
-    def layout(left: Sequence[QWidget], right: Sequence[QWidget], content: QWidget,
+    def layout(self, left: Sequence[QWidget], right: Sequence[QWidget], content: QWidget,
                inspector: Inspector | None) -> QWidget:
         """頁首＋（內容｜右側面板）。"""
         ui = QWidget()
@@ -127,9 +126,10 @@ class Page(QWidget):
         body = QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
-        body.addWidget(content, 1)
         if inspector is not None:
-            body.addWidget(inspector)
+            body.addWidget(side_splitter(content, inspector, self.key, D.panel_width), 1)
+        else:
+            body.addWidget(content, 1)
         v.addLayout(body, 1)
         return ui
 

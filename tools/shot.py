@@ -69,17 +69,27 @@ def main() -> int:
             page.view.set(view)
             pump(0.5)
     elif scenario == "process":
+        from apu_astro.settings import save_settings
         preset = os.environ.get("SHOT_PRESET")     # standard／apu／custom:名稱
         if preset:
-            from apu_astro.settings import save_settings
             save_settings(studio_preset=preset)
         win.step.set("process")
         page = win.page("process")
+        panel = os.environ.get("SHOT_PANEL")       # 兩側面板寬度（px）：左,右
+        if panel:
+            from PySide6.QtWidgets import QSplitter
+            lw, rw = (int(v) for v in panel.split(","))
+            sp = page.inspector.parentWidget()
+            if isinstance(sp, QSplitter):
+                sp.setSizes([lw, max(100, sp.width() - lw - rw), rw])
         page.open_paths([Path(a) for a in args])
         pump(60.0, lambda: page.chain.source is not None and not page.loading)
         want = os.environ.get("SHOT_RES", "quick")
         last = len(page.chain.steps) - 1
         pump(600.0, lambda: page.chain.cached(last, want) is not None and (want == "quick" or page._job is None))
+        src = page.chain.source
+        if src.color and not src.compose:              # 背景認濾鏡（3～6 秒）
+            pump(60.0, lambda: src.filter_guess is not None)
         expand = os.environ.get("SHOT_EXPAND")     # 簡易顯示：展開哪幾個階段（0,1）
         if expand:
             for k in expand.split(","):
@@ -87,6 +97,12 @@ def main() -> int:
         stage = os.environ.get("SHOT_STAGE")       # 簡易顯示：選第幾個階段
         if stage is not None:
             page.steps_panel.select_stage(int(stage))
+            pump(120.0, lambda: page.chain.cached(page.selected, "quick") is not None and page._job is None)
+        add = os.environ.get("SHOT_ADD")           # 加一步：種類@在第幾步後面（例如 dualband@0）
+        if add:
+            kind, _, after = add.partition("@")
+            page.steps_panel.select(int(after or 0))
+            page.add_step(kind)
             pump(120.0, lambda: page.chain.cached(page.selected, "quick") is not None and page._job is None)
         sel = os.environ.get("SHOT_STEP")
         if sel is not None:
