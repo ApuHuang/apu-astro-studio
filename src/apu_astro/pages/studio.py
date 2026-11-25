@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QFileDialog, QFormLayout, QGr
 
 from .. import icons
 from ..settings import load_settings, save_settings
+from .. import perflog
 from ..studio import backend, chain as ch, export, masks, ops, presets, tips
 from ..studio import tools as tools_mod
 from ..studio.tools import T, Cancelled, RegionOutside
@@ -83,6 +84,8 @@ class StudioPage(Page):
         self._threads: list[threading.Thread] = []   # 還在跑的背景工作（關頁面時要等它們結束）
         self._gen = 0
         self._busy_since = 0.0
+        self._changed_at = 0.0           # 最後一次改參數的時間（速度紀錄用）
+        self._display_ms = 0.0
         self._last: dict[str, ch.Result] = {}
         self._hover_text = ""
         self._tool_mode: str | None = None       # brush_exclude／brush_mask／pick_sel／pick_mask／crop／region
@@ -1197,6 +1200,7 @@ class StudioPage(Page):
         停止操作 RELEASE_MS 後改算快速層，再來是完整解析度或預覽區。"""
         if self.chain.source is None:
             return
+        self._changed_at = time.time()
         self._full_timer.stop()
         self._region_timer.stop()
         self._quick_timer.start()
@@ -1323,6 +1327,7 @@ class StudioPage(Page):
             if r.res == "inter":
                 self.has_result = True
                 self.refresh_view()
+                self._log_perf(r)
                 if self._inter_pending:
                     self._throttle_inter()
                 return
@@ -1333,9 +1338,14 @@ class StudioPage(Page):
             text = (T(f"預覽完成（{took:.1f} 秒）", f"Preview ready ({took:.1f} s)") if res == "quick"
                     else T(f"完整解析度完成（{took:.1f} 秒）", f"Full resolution ready ({took:.1f} s)") if res == "full"
                     else T(f"預覽區完成（{took:.1f} 秒）", f"Preview area ready ({took:.1f} s)"))
+            slow = perflog.slowest(r.timings)
+            if slow is not None and len(r.timings) > 1:
+                name = tools_mod.get(slow[0]).title
+                text = T(f"{text.zh}・最慢：{name.zh} {slow[1]:.1f} 秒", f"{text.en} · slowest: {name.en} {slow[1]:.1f} s")
             self.set_status(lambda: str(text), None)
             self.has_result = True
             self.refresh_view()
+            self._log_perf(r, took)
             self._fill_steps_soft()
             if res == "quick" or (self.chain.region is not None and res != self.chain.region_res()):
                 self._detail_timer()
@@ -1365,6 +1375,16 @@ class StudioPage(Page):
             self.set_status(lambda: str(T("發生錯誤", "Something went wrong")), None)
             error(self, str(ev[2])[-2000:])
 
+    def _log_perf(self, r: ch.Result, wall: float | None = None) -> None:
+        """速度紀錄（perflog）：這張從改參數到出來多久、重算了哪幾步、轉成顯示用多久。"""
+        src = self.chain.source
+        shape = list(src.image.shape[-2:]) if src is not None and src.image is not None else None
+        perflog.record({"res": r.res, "index": r.index, "shape": shape,
+                        "since_change": round(time.time() - self._changed_at, 3) if self._changed_at else None,
+                        "wall": round(wall, 3) if wall is not None else None,
+                        "steps": [[k, round(sec, 3)] for _i, k, sec in r.timings],
+                        "display_ms": round(self._display_ms, 1)})
+
     def _fill_steps_soft(self) -> None:
         """有新的警告時才更新清單（重建清單會閃一下）。"""
         warn = {i for i, r in self._step_warnings().items() if r}
@@ -1390,7 +1410,9 @@ class StudioPage(Page):
         step = self.current_step()
         scale = self.chain.scale(r.res)
         self.layer_seg.setVisible(r.state.separated)
+        t0 = time.perf_counter()
         disp = self.chain.display(r, self.layer_view.get())
+        self._display_ms = (time.perf_counter() - t0) * 1000
         self._note_stats(index, r)
         self.image.set_label(self._status_label(index, r))
         if step is not None and step.kind == "gradient" and self._tool_mode != "crop":

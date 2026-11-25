@@ -20,6 +20,7 @@ import copy
 import hashlib
 import json
 import threading
+import time
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -235,6 +236,8 @@ class Result:
     views: dict
     index: int                # 算到第幾步（-1 是來源）
     res: str
+    # 這次真的算了哪幾步、各花多少秒：[(第幾步, 工具 kind, 秒)]；快取命中、沿用的不列
+    timings: list = field(default_factory=list)
 
 
 class Chain:
@@ -487,6 +490,7 @@ class Chain:
         if region and start < upto:
             # 預覽區：每一步的輸入在快速預覽的樣子（還沒有完整解析度的統計時從這裡量）；通常已經算好在快取裡
             self.evaluate(upto, "quick", steps, cancel)
+        timings: list[tuple[int, str, float]] = []
         for i in range(start + 1, upto + 1):
             if cancel():
                 raise Cancelled()
@@ -524,10 +528,12 @@ class Chain:
                     if not any(st.enabled for st in steps[:i]):
                         ctx.full_input = self.source.image
                 progress(i / (upto + 1), step.kind)
+                t0 = time.perf_counter()
                 try:
                     state = tool.run(state, step.params, step.layer, step.mask, ctx)
                 except papi.Cancelled as exc:
                     raise Cancelled() from exc
+                timings.append((i, step.kind, time.perf_counter() - t0))
                 with self._lock:
                     self._analysis[akey] = (in_key, acache)
             with self._lock:
@@ -543,7 +549,7 @@ class Chain:
                 for i in range(0, start + 1):
                     self._mark_full(base[i])
         progress(1.0, "")
-        return Result(state, views, upto, res)
+        return Result(state, views, upto, res, timings)
 
     def _mark_full(self, key: str) -> None:
         self._full_keys[key] = None
