@@ -33,7 +33,7 @@ from ..ui.histogram import Histogram
 from ..ui.imageview import ImageView
 from ..ui.var import Var
 from ..ui.widgets import (Hero, InfoButton, side_splitter, MetricRow, PanelGroup, ParameterSlider, ParameterToggle, Segmented,
-                          button, delayed, error, hline, label)
+                          button, delayed, error, hline, label, tip_html)
 from ..ui.worker import Bridge, run_thread
 from .base import Page
 from .studio_steps import StepPanel
@@ -809,14 +809,7 @@ class StudioPage(Page):
         """滑鼠停留說明：效果與反效果（studio/tips.py），沒有的話用控制項自己的 help。"""
         return self._tip_html(tips.get(step.kind, spec.get("key") or spec["type"]) or spec.get("help"))
 
-    @staticmethod
-    def _tip_html(t) -> str | None:
-        if not t:
-            return None
-        # 包成固定寬度的 rich text：純文字的提示一行到底；只用 <qt> 的話寬度跟螢幕有關，有時擠成很窄
-        import html
-        return ("<table width='340'><tr><td>" + html.escape(str(t)).replace("\n", "<br>")
-                + "</td></tr></table>")
+    _tip_html = staticmethod(tip_html)
 
     def _control(self, spec: dict, step: ch.Step) -> QWidget | None:
         w = self._control_widget(spec, step)

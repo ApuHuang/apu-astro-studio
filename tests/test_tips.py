@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 from conftest import pump
 
 from apu_astro.studio import tips
@@ -57,3 +58,31 @@ def test_inspector_resizable_and_tooltips(app, window, tmp_path):
     assert int(widths.get("process", 0)) >= 400 and "process.left" in widths
     for key in ("pick", "stack"):
         assert window.page(key).findChildren(QSplitter)
+
+
+def test_stack_options_have_photons_tips(window):
+    """疊圖頁每個選項都掛上 Photons 的 gui.tip.*（0.5 起才有；Tk 版用到的鍵這裡都要用到）。"""
+    import re
+    from pathlib import Path
+
+    import apu_photons
+    from apu_photons import i18n as pi18n
+    from PySide6.QtWidgets import QWidget
+    from apu_astro.ui.widgets import ParameterSlider, ParameterToggle, Segmented
+
+    keys = {k[len("gui.tip."):] for k in pi18n._CATALOG["zh"] if k.startswith("gui.tip.")}
+    if not keys:
+        pytest.skip("這版 Photons 沒有選項說明（gui.tip.*）")
+    page = window.page("stack")
+    from apu_astro.ui.widgets import Inspector
+    ins = page.findChildren(Inspector)[0]
+    missing = [w for w in ins.findChildren(QWidget) if isinstance(w, (ParameterSlider, ParameterToggle, Segmented))
+               and not w.toolTip()]
+    assert not missing, [type(w).__name__ for w in missing]
+    tips = {w.toolTip() for w in ins.findChildren(QWidget) if w.toolTip()}
+    gui = (Path(apu_photons.__file__).parent / "gui.py").read_text(encoding="utf-8")
+    used_by_tk = set(re.findall(r'_tip\([^,]+, "(\w+)"\)', gui)) | {"weights", "local_norm", "distortion", "clamp",
+                                                                      "workers", "memory", "trial"}
+    from apu_astro.ui.widgets import tip_html
+    lost = sorted(k for k in used_by_tk & keys if tip_html(pi18n.tr(f"gui.tip.{k}")) not in tips)
+    assert not lost, lost

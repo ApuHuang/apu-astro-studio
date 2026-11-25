@@ -38,7 +38,7 @@ from ..theme import D, fonts
 from ..ui.imageview import ImageView
 from ..ui.var import Var
 from ..ui.widgets import (Hero, Inspector, MetricRow, ParameterSlider, ParameterToggle, Segmented, ask_three, ask_yes_no,
-                          button,
+                          button, tip_html,
                           error, info, label, short_path, warn)
 from ..ui.worker import Bridge, run_thread
 from .base import Page, Views
@@ -338,6 +338,16 @@ class StackPage(Page):
         self.log_text.setPlainText("\n".join(self.log_lines))
         return self.log_text
 
+    @staticmethod
+    def _tip(key: str, *widgets: QWidget) -> None:
+        """選項的滑鼠停留說明：Photons 的 gui.tip.*（做什麼、調太多或太少的反效果；Photons 0.5 起才有，沒有就不掛）。"""
+        try:
+            text = tip_html(ptr(f"gui.tip.{key}"))
+        except KeyError:
+            return
+        for w in widgets:
+            w.setToolTip(text)
+
     def _build_inspector(self) -> Inspector:
         ins = Inspector()
         g = ins.add(self.group("result", ptr("gui.group.result"), ptr("gui.group.result.info")))
@@ -346,21 +356,23 @@ class StackPage(Page):
 
         g = ins.add(self.group("calibration", ptr("gui.group.calibration"), ptr("gui.group.calibration.info")))
         self.cal_summary = g.add(label("", D.label, 8.5, wrap=True))
-        g.add(ParameterSlider(ptr("gui.slider.temp_tol"), self.temp_tol, 0.5, 10, lambda v: f"±{v:.1f}°C", 0.5), 4)
-        g.add(ParameterToggle(ptr("gui.toggle.split_nights"), self.split_nights))
-        g.add(ParameterToggle(ptr("gui.toggle.flat_any_night"), self.flat_any_night))
+        self._tip("temp_tol", g.add(ParameterSlider(ptr("gui.slider.temp_tol"), self.temp_tol, 0.5, 10,
+                                                    lambda v: f"±{v:.1f}°C", 0.5), 4))
+        self._tip("split_nights", g.add(ParameterToggle(ptr("gui.toggle.split_nights"), self.split_nights)))
+        self._tip("flat_any_night", g.add(ParameterToggle(ptr("gui.toggle.flat_any_night"), self.flat_any_night)))
         g.add_row(button(ptr("gui.btn.show_calibration"), on_click=lambda: self.view.set("calibration")))
 
         g = ins.add(self.group("integration", ptr("gui.group.integration"), ptr("gui.group.integration.info")))
-        g.add(Segmented([("winsorized", "Winsorized"), ("sigma", "Sigma"), ("average", ptr("gui.rej.average")),
-                         ("median", ptr("gui.rej.median"))], self.rejection, stretch=True))
+        self._tip("rejection", g.add(Segmented([("winsorized", "Winsorized"), ("sigma", "Sigma"),
+                                                ("average", ptr("gui.rej.average")),
+                                                ("median", ptr("gui.rej.median"))], self.rejection, stretch=True)))
         sec = lambda v: ptr("gui.value.sigma", v=v)  # noqa: E731
         self.low_slider = g.add(ParameterSlider(ptr("gui.slider.low"), self.low, 1.5, 8, sec, 0.1), 6)
         self.high_slider = g.add(ParameterSlider(ptr("gui.slider.high"), self.high, 1.5, 8, sec, 0.1))
-        g.add(ParameterToggle(ptr("gui.toggle.weights"), self.weights))
-        g.add(ParameterToggle(ptr("gui.toggle.local_norm"), self.local_norm))
-        g.add(ParameterToggle(ptr("gui.toggle.clamp"), self.clamp))
-        g.add(ParameterToggle(ptr("gui.toggle.distortion"), self.distortion))
+        self._tip("low", self.low_slider)
+        self._tip("high", self.high_slider)
+        for key in ("weights", "local_norm", "clamp", "distortion"):
+            self._tip(key, g.add(ParameterToggle(ptr(f"gui.toggle.{key}"), getattr(self, key))))
 
         g = ins.add(self.group("output", ptr("gui.group.output"), ptr("gui.group.output.info")))
         self.align_row = QWidget()
@@ -370,17 +382,20 @@ class StackPage(Page):
         self.align_combo = QComboBox()
         self.align_combo.activated.connect(self._align_combo_selected)
         ar.addWidget(self.align_combo)
-        g.add(self.align_row)
-        g.add(label(ptr("gui.output.scale"), D.secondary, 8.5))
-        g.add(Segmented([("0.5", "0.5×"), ("1", "1×"), ("2", "2×")], self.scale, stretch=True))
+        self._tip("apply_to", g.add(self.align_row))
+        self._tip("scale", g.add(label(ptr("gui.output.scale"), D.secondary, 8.5)),
+                  g.add(Segmented([("0.5", "0.5×"), ("1", "1×"), ("2", "2×")], self.scale, stretch=True)))
         self.drizzle_toggle = g.add(ParameterToggle(ptr("gui.toggle.drizzle"), self.drizzle), 4)
         self.pixfrac_slider = g.add(ParameterSlider(ptr("gui.slider.pixfrac"), self.pixfrac, 0.5, 1.0,
                                                     lambda v: f"{v:.2f}", 0.05))
         self.fill_toggle = g.add(ParameterToggle(ptr("gui.toggle.fill_holes"), self.fill_holes))
-        g.add(ParameterToggle(ptr("gui.toggle.crop"), self.crop))
+        self._tip("crop", g.add(ParameterToggle(ptr("gui.toggle.crop"), self.crop)))
         self.cov_slider = g.add(ParameterSlider(ptr("gui.slider.min_coverage"), self.min_cov, 0.5, 1.0,
                                                 lambda v: f"{v:.0%}", 0.05))
         self.merge_toggle = g.add(ParameterToggle(ptr("gui.toggle.merge"), self.merge))
+        for key, w in (("drizzle", self.drizzle_toggle), ("pixfrac", self.pixfrac_slider),
+                       ("fill_holes", self.fill_toggle), ("min_coverage", self.cov_slider), ("merge", self.merge_toggle)):
+            self._tip(key, w)
         self.grid_row = QWidget()
         gr = QVBoxLayout(self.grid_row)
         gr.setContentsMargins(0, 0, 0, 4)
@@ -388,14 +403,17 @@ class StackPage(Page):
         self.grid_combo = QComboBox()
         self.grid_combo.activated.connect(lambda i: self.grid.set(self.grid_combo.itemText(i)))
         gr.addWidget(self.grid_combo)
-        g.add(self.grid_row)
-        g.add(ParameterToggle(ptr("gui.toggle.dual_band"), self.dual_band))
+        self._tip("grid", g.add(self.grid_row))
+        self._tip("dual_band", g.add(ParameterToggle(ptr("gui.toggle.dual_band"), self.dual_band)))
         row = QHBoxLayout()
-        row.addWidget(label(ptr("gui.output.bits")), 1)
-        row.addWidget(Segmented([("32", "32-bit"), ("16", "16-bit")], self.bits))
+        bits_label, bits = label(ptr("gui.output.bits")), Segmented([("32", "32-bit"), ("16", "16-bit")], self.bits)
+        row.addWidget(bits_label, 1)
+        row.addWidget(bits)
         g.lay.addLayout(row)
-        g.add(label(ptr("gui.output.target"), D.secondary, 8.5), 8)
+        self._tip("bits", bits_label, bits)
+        target_label = g.add(label(ptr("gui.output.target"), D.secondary, 8.5), 8)
         self.target_edit = QLineEdit(self.target.get())
+        self._tip("target", target_label, self.target_edit)
         self.target_edit.textChanged.connect(self.target.set)
         g.add(self.target_edit)
         g.add(label(ptr("gui.output.folder"), D.secondary, 8.5), 8)
@@ -406,12 +424,14 @@ class StackPage(Page):
 
         g = ins.add(self.group("performance", ptr("gui.group.performance"), ptr("gui.group.performance.info")))
         self.gpu_toggle = g.add(ParameterToggle(ptr("gui.toggle.gpu"), self.gpu))
+        self._tip("gpu", self.gpu_toggle)
         self.gpu_label = g.add(label("", D.secondary, 8.5))
-        g.add(ParameterSlider(ptr("gui.slider.workers"), self.workers, 1, max(2, os.cpu_count() or 2),
-                              lambda v: f"{v:.0f}"), 4)
-        g.add(ParameterSlider(ptr("gui.slider.memory"), self.memory, 1, 32, lambda v: f"{v:.0f} GB"))
-        g.add(ParameterSlider(ptr("gui.slider.trial"), self.preview_n, 5, 60,
-                              lambda v: ptr("gui.value.frames", n=int(v))))
+        self._tip("workers", g.add(ParameterSlider(ptr("gui.slider.workers"), self.workers, 1,
+                                                   max(2, os.cpu_count() or 2), lambda v: f"{v:.0f}"), 4))
+        self._tip("memory", g.add(ParameterSlider(ptr("gui.slider.memory"), self.memory, 1, 32,
+                                                  lambda v: f"{v:.0f} GB")))
+        self._tip("trial", g.add(ParameterSlider(ptr("gui.slider.trial"), self.preview_n, 5, 60,
+                                                 lambda v: ptr("gui.value.frames", n=int(v)))))
         # 快取（校正後的 frame、master 校正檔、工作檔）不會自己變小：看得到大小、可以清除（Photons 0.3）
         self.cache_btn = button(ptr("gui.btn.clear_cache"), tooltip=ptr("gui.cache.info"), on_click=self._clear_cache)
         self.cache_label = label("", D.secondary, 8.5)

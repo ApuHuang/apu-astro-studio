@@ -23,6 +23,14 @@ from .var import Var
 QWIDGETSIZE_MAX = 16777215
 
 
+def tip_html(t) -> str | None:
+    """滑鼠停留說明包成固定 340 px 寬的 rich text：純文字的提示一行到底；只用 <qt> 的話寬度跟螢幕有關，有時擠成很窄。"""
+    if not t:
+        return None
+    import html
+    return "<table width='340'><tr><td>" + html.escape(str(t)).replace("\n", "<br>") + "</td></tr></table>"
+
+
 def button(text: str, kind: str | None = None, tooltip: str | None = None,
            on_click: Callable[[], None] | None = None) -> QPushButton:
     """kind：None（一般）、"prominent"（藍色主要動作，一個畫面最多一個）、"flat"。"""
