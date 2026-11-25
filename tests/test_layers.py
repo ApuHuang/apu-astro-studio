@@ -260,3 +260,40 @@ def test_auto_region_when_zoomed_in(app, window, tmp_path):
     assert page.chain.region is None and not page._region_auto
     page.close_page()          # 取消並等背景工作（AI 推論）結束，不留到下一項測試
     assert page.wait_idle(0)
+
+
+def _branch_steps():
+    return [ch.new_step("gradient"), ch.new_step("star_split"),
+            ch.new_step("stretch", "starless", method="auto"), ch.new_step("stretch", "stars", method="arcsinh"),
+            ch.new_step("color_grade", "starless", vibrance=0.2), ch.new_step("sharpen", "starless"),
+            ch.new_step("star_merge")]
+
+
+def test_branch_change_reuses_other_branch(monkeypatch):
+    """改星點分支：無星圖的步驟直接沿用（不重算），成品跟從頭算的逐位元相同；反過來也一樣。"""
+    for res in ("quick", "full"):
+        c = _small_chain(monkeypatch, steps=_branch_steps())
+        last = len(c.steps) - 1
+        c.evaluate(last, res)
+        c.steps[3].params["beta"] = float(c.steps[3].params.get("beta", 10.0)) * 1.5     # 星點的拉伸
+        r = c.evaluate(last, res)
+        assert [k for _i, k, _s in r.timings] == ["stretch", "star_merge"]
+        fresh = _small_chain(monkeypatch, steps=c.snapshot())
+        assert np.array_equal(r.state.layers["main"], fresh.evaluate(last, res).state.layers["main"])
+
+        c.steps[4].params["vibrance"] = 0.5                   # 無星圖的調色：星點拉伸沿用
+        r = c.evaluate(last, res)
+        assert [k for _i, k, _s in r.timings] == ["color_grade", "sharpen", "star_merge"]
+        fresh = _small_chain(monkeypatch, steps=c.snapshot())
+        assert np.array_equal(r.state.layers["main"], fresh.evaluate(last, res).state.layers["main"])
+
+
+def test_disabling_last_step_needs_no_compute(monkeypatch):
+    """停用的步驟不算進鍵：關掉最後一步不用算，直接是前一步的結果。"""
+    c = _small_chain(monkeypatch)
+    last = len(c.steps) - 1
+    before = c.evaluate(last - 1, "quick").state
+    c.evaluate(last, "quick")
+    c.steps[last].enabled = False
+    r = c.evaluate(last, "quick")
+    assert r.timings == [] and np.array_equal(r.state.layers["main"], before.layers["main"])

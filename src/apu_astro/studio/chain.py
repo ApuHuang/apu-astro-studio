@@ -6,9 +6,12 @@
 - 整張統計（背景模型、白平衡、天空、拉伸參數、遮罩與顯示的自動拉伸）：完整解析度一律自己量（出圖跟 0.1.x 一樣），
   量到的值依「這一步、這個輸入」存起來（_stats 的 "full"），回灌給快速層、互動層、預覽區；完整解析度還沒算過時，
   預覽用快速層量的（"quick"；互動層、預覽區從快速層同一步的輸入量，ctx.ref）。拖滑桿時統計不用重量
+  （2026-11-25 試過反過來讓完整解析度讀快速層的統計：NGC1499 出圖跟預覽的差反而從 17.6 變 20.6 階，差異不是統計造成的，撤回）
 - 去星：完整解析度算過後，結果縮小存起來（_split_full），去星和上游的參數都沒變（輸入鍵一樣）時快速層、互動層直接沿用；
   沿用時快速層、互動層的快取鍵加上記號，下游自動重算
 - 去星把一層分成 starless／stars 兩層，後面的步驟各自選要作用在哪一層，合成星點再合回一層
+- 分支各算各的：去星之後只作用在一層的步驟，鍵只看那一層的歷史（_key_info）；結果另外存一份單層快取（_layer_cache），
+  改了星點分支，無星圖的步驟直接拿上次的那一層（反過來也一樣），不用重算。停用的步驟不算進鍵
 - 完整解析度的結果很大（2000 萬像素彩色一層約 240 MB），超過記憶體上限就丟掉最久沒用的，要用時從最近的結果重算
 
 引擎不 import Qt；介面在背景執行緒呼叫 evaluate()。
@@ -247,6 +250,8 @@ class Chain:
         self.memory_budget = memory_budget
         self._lock = threading.RLock()
         self._cache: OrderedDict[tuple[str, int], tuple[str, State, dict]] = OrderedDict()
+        # (解析度, 步驟 id) → (單層鍵, 那一層, phase, notes, warnings, views)：只動一層的步驟，另一個分支改了也能沿用
+        self._layer_cache: dict[tuple[str, str], tuple] = {}
         self._analysis: dict[tuple[str, str], tuple[str, dict]] = {}
         self._source_states: dict[str, State] = {}
         # (步驟 id, 輸入鍵, "full"／"quick") → 那個解析度量的整張統計
@@ -269,6 +274,7 @@ class Chain:
             self._source_psf = None
             self._spike_angle = "unset"
             self._cache.clear()
+            self._layer_cache.clear()
             self._analysis.clear()
             self._source_states.clear()
             self._stats.clear()
@@ -370,29 +376,87 @@ class Chain:
 
     # ---------- 快取
 
-    def _base_keys(self, steps: list[Step]) -> list[str]:
-        """每一步的鍵＝這一步與上游所有參數的 hash（跟解析度無關）。"""
-        h = hashlib.sha1(f"src{self.source_revision}".encode())
-        out = []
+    def _plan(self, steps: list[Step]) -> list[tuple[str, ...] | None]:
+        """每一步作用在哪一層：("starless",)／("stars",)＝只動那一層（去星之後）；None＝整個狀態；()＝停用。"""
+        layers: tuple[str, ...] = ("main",)
+        plan: list[tuple[str, ...] | None] = []
         for s in steps:
-            h = hashlib.sha1(h.digest() + s.key_part().encode())
-            out.append(h.hexdigest())
-        return out
+            if not s.enabled:
+                plan.append(())
+                continue
+            if s.kind == "star_split":
+                plan.append(None)
+                layers = ("starless", "stars")
+                continue
+            if s.kind == "star_merge":
+                plan.append(None)
+                layers = ("main",)
+                continue
+            target = None
+            if len(layers) > 1:
+                fake = State({n: None for n in layers}, {})
+                t = tuple(get(s.kind).target_layers(fake, s.layer))
+                if len(t) == 1 and t[0] in layers:
+                    target = t
+            plan.append(target)
+        return plan
+
+    def _key_pass(self, steps: list[Step], plan: list, marks: list[bool] | None = None) -> tuple[list, list, list]:
+        """一趟鍵：(每一步的輸入鍵, 這一步自己的輸出鍵, 這一步之後整個狀態的鍵)。只動一層的步驟，輸入鍵是那一層的歷史。"""
+        def h(a: str, b: str) -> str:
+            return hashlib.sha1(f"{a}|{b}".encode()).hexdigest()
+
+        def comb(hist: dict) -> str:
+            vals = set(hist.values())
+            return next(iter(vals)) if len(vals) == 1 else h("+".join(f"{k}={hist[k]}" for k in sorted(hist)), "")
+
+        hist = {"main": f"src{self.source_revision}"}
+        ins, own, after = [], [], []
+        for i, (s, t) in enumerate(zip(steps, plan)):
+            part = s.key_part() + ("|full-split" if marks and marks[i] else "")
+            if t == ():                         # 停用：直接傳過去
+                k = comb(hist)
+                ins.append(k)
+                own.append(k)
+            elif t is None:
+                k_in = comb(hist)
+                k = h(k_in, part)
+                ins.append(k_in)
+                own.append(k)
+                names = ("starless", "stars") if s.kind == "star_split" else ("main",) if s.kind == "star_merge" \
+                    else tuple(hist)
+                hist = {n: k for n in names}
+            else:
+                name = t[0]
+                k_in = hist[name]
+                k = h(k_in, part)
+                ins.append(k_in)
+                own.append(k)
+                hist = {**hist, name: k}
+            after.append(comb(hist))
+        return ins, own, after
+
+    def _key_info(self, steps: list[Step], res: str = "full") -> dict:
+        """快取用的各種鍵。base＝每一步之後整個狀態的鍵（跟解析度無關）；state＝這個解析度的狀態快取鍵
+        （快速層、互動層在去星沿用完整解析度的結果時，從那一步起加記號，下游跟自己算的分開快取）；
+        in_base／in_key＝這一步的輸入鍵（統計、分析快取用；只動一層的步驟是那一層的歷史）；own＝單層快取的鍵。"""
+        plan = self._plan(steps)
+        in_base, own_base, base = self._key_pass(steps, plan)
+        info = {"plan": plan, "base": base, "in_base": in_base, "state": base, "in_key": in_base, "own": own_base}
+        if res in ("quick", "inter") and self._split_full:
+            marks = [self._split_reuse(s, base[i]) is not None for i, s in enumerate(steps)]
+            if any(marks):
+                in_key, own, state = self._key_pass(steps, plan, marks)
+                info.update(state=state, in_key=in_key, own=own)
+        return info
+
+    def _base_keys(self, steps: list[Step]) -> list[str]:
+        """每一步之後整個狀態的鍵（這一步與上游參數的 hash，跟解析度無關）。"""
+        return self._key_info(steps)["base"]
 
     def _keys(self, steps: list[Step], res: str = "full") -> list[str]:
-        """快取用的鍵：快速層、互動層在去星沿用完整解析度的結果時，從那一步起加記號（下游跟自己算的分開快取）。"""
-        base = self._base_keys(steps)
-        if res not in ("quick", "inter") or not self._split_full:
-            return base
-        h = hashlib.sha1(f"src{self.source_revision}".encode())
-        out = []
-        for i, s in enumerate(steps):
-            part = s.key_part().encode()
-            if self._split_reuse(s, base[i]) is not None:
-                part += b"|full-split"
-            h = hashlib.sha1(h.digest() + part)
-            out.append(h.hexdigest())
-        return out
+        """這個解析度的狀態快取鍵。"""
+        return self._key_info(steps, res)["state"]
 
     def _split_reuse(self, step: Step, key: str) -> State | None:
         """這一步是去星、而且完整解析度算過同樣參數（含上游）的：回傳縮到快速層的結果。"""
@@ -436,6 +500,18 @@ class Chain:
     def _evict(self) -> None:
         small = ("quick", "inter")
         total = sum(st.nbytes() for (res, _i), (_k, st, _v) in self._cache.items() if res not in small)
+        # 單層快取（完整解析度、預覽區）：跟狀態快取共用的陣列不重複算；超過上限先丟它
+        shared = {id(a) for (res, _i), (_k, st, _v) in self._cache.items() if res not in small
+                  for a in st.layers.values()}
+        for key in [k for k in self._layer_cache if k[0] not in small]:
+            arr = self._layer_cache[key][1]
+            if id(arr) not in shared:
+                total += arr.nbytes
+        if total > self.memory_budget:
+            for key in [k for k in self._layer_cache if k[0] not in small]:
+                arr = self._layer_cache.pop(key)[1]
+                if id(arr) not in shared:
+                    total -= arr.nbytes
         for key in list(self._cache):
             if total <= self.memory_budget:
                 break
@@ -465,8 +541,8 @@ class Chain:
         steps = steps if steps is not None else self.snapshot()
         upto = min(upto, len(steps) - 1)
         with self._lock:
-            keys = self._keys(steps, res)
-            base = self._base_keys(steps)
+            info = self._key_info(steps, res)
+            keys, base, plan = info["state"], info["base"], info["plan"]
             qkeys = keys if res in ("quick", "inter") else self._keys(steps, "quick")
             start, state, views = -1, self._source_state(res), {}
             for i in range(upto, -1, -1):
@@ -500,10 +576,12 @@ class Chain:
             if reuse is not None:
                 # 去星：完整解析度算過同樣參數的，直接縮小沿用（快速層抓不到 1～2 px 的暗星）
                 state = reuse if res == "quick" else _downsample_state(reuse, INTER_FACTOR)
+            elif step.enabled and (lhit := self._layer_hit(res, step, plan[i], info["own"][i], state)) is not None:
+                state, views = lhit           # 只動一層、那一層的輸入和參數都沒變（另一個分支改了）：直接沿用
             elif step.enabled:
                 tool = get(step.kind)
-                in_key = keys[i - 1] if i > 0 else f"src{self.source_revision}"
-                in_base = base[i - 1] if i > 0 else f"src{self.source_revision}"
+                in_key = info["in_key"][i]
+                in_base = info["in_base"][i]
                 akey = (step.id, res)
                 with self._lock:
                     prev = self._analysis.get(akey)
@@ -536,6 +614,11 @@ class Chain:
                 timings.append((i, step.kind, time.perf_counter() - t0))
                 with self._lock:
                     self._analysis[akey] = (in_key, acache)
+                    if plan[i] and len(plan[i]) == 1 and plan[i][0] in state.layers:
+                        name = plan[i][0]
+                        self._layer_cache[(res, step.id)] = (info["own"][i], state.layers[name], state.phase.get(name),
+                                                             dict(state.notes.get(name, {})), list(state.warnings),
+                                                             dict(views))
             with self._lock:
                 self._cache[(res, i)] = (keys[i], state, views)
                 self._cache.move_to_end((res, i))
@@ -550,6 +633,24 @@ class Chain:
                     self._mark_full(base[i])
         progress(1.0, "")
         return Result(state, views, upto, res, timings)
+
+    def _layer_hit(self, res: str, step: Step, target, own_key: str, state: State) -> tuple[State, dict] | None:
+        """單層快取：這一步只動一層、那一層的鍵跟上次一樣 → 輸入狀態換上那一層的結果。"""
+        if not target or len(target) != 1 or target[0] not in state.layers:
+            return None
+        with self._lock:
+            hit = self._layer_cache.get((res, step.id))
+        if hit is None or hit[0] != own_key:
+            return None
+        _k, arr, phase, notes, warnings, views = hit
+        name = target[0]
+        out = state.copy()
+        out.layers[name] = arr
+        if phase is not None:
+            out.phase[name] = phase
+        out.notes[name] = dict(notes)
+        out.warnings = list(warnings)
+        return out, dict(views)
 
     def _mark_full(self, key: str) -> None:
         self._full_keys[key] = None

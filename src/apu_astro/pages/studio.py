@@ -2,7 +2,7 @@
 
 左邊步驟清單、中間影像（結果／對照前後／遮罩；去星後可以只看無星圖或星點層）、右邊這一步的設定（依工具自動產生）。
 改任何設定：拖曳中每 THROTTLE_MS 用互動層（快速層再縮小 2 倍）更新一次（throttle，不是等停手），放手用快速層，
-停手後背景算完整解析度（放大到 AUTO_REGION_ZOOM 以上時只算看得到的那一塊）；只重算改到的那一步之後。
+停手 FULL_IDLE_MS 後背景算完整解析度（放大到 AUTO_REGION_ZOOM 以上時只算看得到的那一塊）；只重算改到的那一步之後。
 重算時畫面保留上一張，右下角只顯示小小的進度。
 """
 
@@ -42,6 +42,7 @@ from .studio_steps import StepPanel
 PROJECT_SUFFIX = ".apuastro"
 THROTTLE_MS = 90            # 拖曳中互動層最快多久更新一次
 RELEASE_MS = 180            # 停止操作多久算「放手」（改用快速層）
+FULL_IDLE_MS = 2000         # 停手多久才在背景算完整解析度（算的時候跟介面搶 CPU／顯示卡；以前 650 ms）
 AUTO_REGION_ZOOM = 0.5      # 放大到這個倍率以上（裝置像素／完整尺寸像素），看得到的範圍自動當成預覽區
 AUTO_REGION_PART = 0.6      # 而且只看得到整張的一部分（小影像整張都看得到時算完整解析度就好）
 RES_LABEL = {"inter": T("互動", "Live"), "quick": T("預覽", "Preview"), "full": T("完整", "Full"),
@@ -96,7 +97,7 @@ class StudioPage(Page):
         self._inter_started = 0.0
         self._view_timer = delayed(self, 300, self._auto_region)
         self._region_auto = False                # 預覽區是放大時自動設的（不是使用者框的）
-        self._full_timer = delayed(self, 650, lambda: self._request(self.chain.region_res() or "full"))
+        self._full_timer = delayed(self, FULL_IDLE_MS, lambda: self._request(self.chain.region_res() or "full"))
         self._region_timer = delayed(self, 250, lambda: self._request(self.chain.region_res() or "full"))
         self._inset: tuple | None = None         # 最後一次顯示的預覽區 (步驟, 圖層, 影像, 位置)
         self.view_mode.subscribe(lambda _v: self.refresh_view())
