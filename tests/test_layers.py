@@ -63,22 +63,31 @@ def _measure_log(monkeypatch) -> list:
     return shapes
 
 
-def test_full_resolution_measures_its_own_stats(monkeypatch):
-    """完整解析度一律自己量（出圖跟 0.1.x 一樣）：先算過快速層、互動層、預覽區，結果也跟只算完整解析度的逐位元相同。"""
+def test_full_resolution_reads_preview_stats(monkeypatch):
+    """統計量一次就固定：預覽量過的，完整解析度（出圖）直接用，不再自己量 → 出圖跟預覽一致；
+    沒預覽過的才在完整解析度上量（freeze_stats 關掉時一律自己量，跟只算完整解析度的逐位元相同）。"""
     c = _small_chain(monkeypatch)
     last = len(c.steps) - 1
     c.evaluate(last, "quick")
     c.steps[2].params["strength"] = 0.8
     c.evaluate(last, "inter")
-    c.set_region((40, 60, 160, 220))
-    c.evaluate(last, c.region_res())
+    c.evaluate(last, "quick")
     shapes = _measure_log(monkeypatch)
-    full = c.evaluate(last, "full")
-    assert shapes and all(s == (240, 320) for s in shapes)        # 在完整解析度上量
+    c.evaluate(last, "full")
+    assert not shapes                                              # 用預覽量的，不重量
     fresh = _small_chain(monkeypatch)
     fresh.steps = c.steps
-    alone = fresh.evaluate(last, "full")
-    assert np.array_equal(full.state.layers["main"], alone.state.layers["main"])
+    fresh.evaluate(last, "full")
+    assert shapes and all(s == (240, 320) for s in shapes)        # 沒預覽過：在完整解析度上量
+
+    old = _small_chain(monkeypatch)
+    old.freeze_stats = False
+    old.steps = c.steps
+    old.evaluate(last, "quick")
+    a = old.evaluate(last, "full").state.layers["main"]
+    alone = _small_chain(monkeypatch)
+    alone.steps = c.steps
+    assert np.array_equal(a, alone.evaluate(last, "full").state.layers["main"])
 
 
 def test_full_stats_fed_back_to_previews(monkeypatch):
@@ -297,3 +306,26 @@ def test_disabling_last_step_needs_no_compute(monkeypatch):
     c.steps[last].enabled = False
     r = c.evaluate(last, "quick")
     assert r.timings == [] and np.array_equal(r.state.layers["main"], before.layers["main"])
+
+
+def test_auto_edges_measured_at_full_resolution(monkeypatch):
+    """自動裁邊：快速層、互動層用完整解析度量的邊（換算成自己的像素），裁到的範圍跟完整解析度一樣，不含壞邊。"""
+    img = _star_field(240, 320, color=True)
+    img[:, :7] = 0.0                                  # 上面 7 列、左邊 5 欄是疊圖邊緣（0）
+    img[:, :, :5] = 0.0
+    img[:, -3:] *= 0.3                                # 下面 3 列暗掉
+    c = _small_chain(monkeypatch, steps=[ch.new_step("geometry", auto_edges=True)], image=img.astype(np.float32))
+    full = c.evaluate(0, "full")
+    top, bottom, left, right = full.views["edges_full"]
+    assert top >= 7 and left >= 5 and bottom >= 3
+    for res in ("quick",):
+        r = c.evaluate(0, res)
+        s = int(c.scale(res))
+        assert r.views["edges_full"] == (top, bottom, left, right)
+        y0, x0 = -(-top // s), -(-left // s)            # 快速層的第 0 列＝完整尺寸的 y0·s 起
+        p = r.state.layers["main"]
+        want = ch._downsample(img[:, y0 * s:(y0 + p.shape[1]) * s, x0 * s:(x0 + p.shape[2]) * s], s)
+        assert np.allclose(p, want, atol=1e-6)
+        assert (y0 + p.shape[1]) * s <= 240 - bottom and (x0 + p.shape[2]) * s <= 320 - right
+    inter = c.evaluate(0, "inter").state.layers["main"]       # 互動層＝快速層再縮小：一樣沒有壞邊
+    assert inter[:, 0].min() > 0.005 and inter[:, :, 0].min() > 0.005

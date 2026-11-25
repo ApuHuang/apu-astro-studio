@@ -181,6 +181,17 @@ class Geometry(Tool):
         return top, bottom, left, right
 
     @staticmethod
+    def scale_edges(full: tuple, full_hw: tuple, hw: tuple, scale: float) -> tuple[int, int, int, int]:
+        """完整尺寸的 (上, 下, 左, 右) → 縮小 scale 倍（整數倍、面積平均、尾端不滿一格的丟掉）的圖：
+        第 r 列涵蓋完整尺寸的 [r·s, (r+1)·s)，只留整格都在裁切範圍裡的。"""
+        s = int(round(scale))
+        top, bottom, left, right = full
+        (H, W), (h, w) = full_hw, hw
+        y0, y1 = -(-top // s), min(h, (H - bottom) // s)
+        x0, x1 = -(-left // s), min(w, (W - right) // s)
+        return y0, h - y1, x0, w - x1
+
+    @staticmethod
     def transform(p: np.ndarray, params: dict, scale: float, edges: tuple | None = None) -> np.ndarray:
         if params.get("auto_edges"):
             top, bottom, left, right = edges if edges is not None else Geometry.detect_edges(p)
@@ -211,8 +222,19 @@ class Geometry(Tool):
             edges = None
             if params.get("auto_edges"):
                 # 所有圖層用同一組邊（照第一層量）；記下完整尺寸的值，預覽區換算座標用
-                edges = self.detect_edges(ops.planes(state.layers[first]))
-                ctx.view["edges_full"] = tuple(int(round(v * ctx.scale)) for v in edges)
+                img0 = ops.planes(state.layers[first])
+                if ctx.full_input is not None and ctx.scale > 1:
+                    # 輸入就是來源：邊在完整解析度上量，換成這個解析度只留整格都在範圍內的像素。
+                    # 縮小的圖上量會差幾個像素：預覽多含一條疊圖邊緣，去光梯度、校色的整張統計跟著偏
+                    # （NGC1499：預覽跟出圖平均差 17.6 階，改成這樣剩 2.3 階）
+                    full = ctx.cache.get(("edges_full",))
+                    if full is None:
+                        full = ctx.cache[("edges_full",)] = self.detect_edges(ops.planes(ctx.full_input))
+                    edges = self.scale_edges(full, ctx.full_input.shape[-2:], img0.shape[-2:], ctx.scale)
+                    ctx.view["edges_full"] = tuple(full)
+                else:
+                    edges = self.detect_edges(img0)
+                    ctx.view["edges_full"] = tuple(int(round(v * ctx.scale)) for v in edges)
             for name, img in state.layers.items():
                 out.layers[name] = self.transform(ops.planes(img), params, ctx.scale, edges)
             return out

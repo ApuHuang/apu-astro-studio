@@ -69,7 +69,7 @@ class Ctx:
     ref_scale: float = 1.0
     region: dict | None = None
     layer: str = "main"
-    full_input: np.ndarray | None = None          # 預覽區且這一步的輸入就是來源時：整張完整解析度的輸入
+    full_input: np.ndarray | None = None          # 這一步的輸入就是來源時：整張完整解析度的輸入
     notes: dict = field(default_factory=dict)     # 輸入狀態的各層附註（State.notes）
     frame_ops: list | None = None                 # 前面的裁切／旋轉／翻轉（chain._geometry_ops），換算回原圖座標用
     # 整張統計（這一步、這個輸入）：stats 是這個解析度量的、寫在這裡；stats_read 是優先讀的（完整解析度量的，

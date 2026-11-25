@@ -3,10 +3,12 @@
 - 每一步記住輸入、參數與結果。改了第 k 步，只重算 k 之後；前面的結果沿用
 - 解析度：inter（互動層：快速層再縮小 INTER_FACTOR 倍，拖滑桿時）、quick（縮小，放手時）、full（完整，停手後背景算）、
   region（預覽區：只算框起來的那一塊，完整解析度）
-- 整張統計（背景模型、白平衡、天空、拉伸參數、遮罩與顯示的自動拉伸）：完整解析度一律自己量（出圖跟 0.1.x 一樣），
-  量到的值依「這一步、這個輸入」存起來（_stats 的 "full"），回灌給快速層、互動層、預覽區；完整解析度還沒算過時，
-  預覽用快速層量的（"quick"；互動層、預覽區從快速層同一步的輸入量，ctx.ref）。拖滑桿時統計不用重量
-  （2026-11-25 試過反過來讓完整解析度讀快速層的統計：NGC1499 出圖跟預覽的差反而從 17.6 變 20.6 階，差異不是統計造成的，撤回）
+- 整張統計（背景模型、白平衡、天空、拉伸參數、遮罩與顯示的自動拉伸）：依「這一步、這個輸入」量一次就固定
+  （_stats 的 "full"／"quick"，freeze_stats）。預覽先用快速層量的（互動層、預覽區從快速層同一步的輸入量，ctx.ref）；
+  完整解析度（出圖）先讀已經量好的（完整的、再來預覽的），沒有才自己量，量到的回灌給預覽 → 出圖跟預覽一致，
+  完整解析度算完畫面不會跳色（2026-11-26 起；以前完整解析度一律自己量、跟 0.1.x 逐位元相同）。拖滑桿時統計不用重量
+- 自動裁邊：輸入是來源時在完整解析度上量，各解析度裁到同一個範圍（以前縮小的圖上量會差幾個像素、多含一條疊圖邊緣，
+  NGC1499 預覽跟出圖差 17.6 階）
 - 去星：完整解析度算過後，結果縮小存起來（_split_full），去星和上游的參數都沒變（輸入鍵一樣）時快速層、互動層直接沿用；
   沿用時快速層、互動層的快取鍵加上記號，下游自動重算
 - 去星把一層分成 starless／stars 兩層，後面的步驟各自選要作用在哪一層，合成星點再合回一層
@@ -250,6 +252,9 @@ class Chain:
         self.memory_budget = memory_budget
         self._lock = threading.RLock()
         self._cache: OrderedDict[tuple[str, int], tuple[str, State, dict]] = OrderedDict()
+        # True：完整解析度（出圖）先讀預覽已經量好的統計，沒有才自己量（統計固定，出圖跟預覽一致）。
+        # NGC1499（裁邊改成完整解析度量之後）：完整解析度算完之前預覽跟出圖差 2.29 階、紅 −2.9 → 1.37 階、色偏 ±0.2
+        self.freeze_stats = True
         # (解析度, 步驟 id) → (單層鍵, 那一層, phase, notes, warnings, views)：只動一層的步驟，另一個分支改了也能沿用
         self._layer_cache: dict[tuple[str, str], tuple] = {}
         self._analysis: dict[tuple[str, str], tuple[str, dict]] = {}
@@ -590,8 +595,11 @@ class Chain:
                 if step.kind in ("deconv", "star_split"):
                     ctx.frame_ops = self._geometry_ops(i - 1, steps) if i > 0 else []
                 if res == "full":
-                    # 完整解析度：自己量（跟 0.1.x 一樣），量到的存起來回灌給預覽
+                    # 完整解析度：自己量（跟 0.1.x 一樣），量到的存起來回灌給預覽；freeze_stats 時先讀預覽量的
                     ctx.stats = self._stats_for(step.id, in_base, "full")
+                    quick_stats = self._stats_get(step.id, in_base, "quick") if self.freeze_stats else None
+                    if quick_stats:
+                        ctx.stats_read = (ctx.stats, quick_stats)
                 else:
                     ref = None if res == "quick" else self._quick_input(i, qkeys, required=region)
                     if ref is not None:
@@ -603,8 +611,9 @@ class Chain:
                 ctx.interactive = res == "inter"
                 if region:
                     ctx.region = state.region
-                    if not any(st.enabled for st in steps[:i]):
-                        ctx.full_input = self.source.image
+                if not any(st.enabled for st in steps[:i]):
+                    # 輸入就是來源：給完整解析度的原圖（自動裁邊在它上面量，各解析度裁到同一個範圍）
+                    ctx.full_input = self.source.image
                 progress(i / (upto + 1), step.kind)
                 t0 = time.perf_counter()
                 try:
