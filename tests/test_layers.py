@@ -178,9 +178,10 @@ def test_star_split_reuses_full_result_until_params_change(monkeypatch):
     c.steps[2].params["strength"] = 0.7           # 下游改了：去星還是沿用
     assert np.array_equal(c.evaluate(1, "quick").state.layers["stars"], down.layers["stars"])
     smooth = c.steps[0].params.get("smooth")
-    c.steps[0].params["smooth"] = 0.9             # 上游改了：快速層自己算
+    c.steps[0].params["smooth"] = 0.9             # 上游改了：不能直接沿用，用完整解析度的結果當基準快速去星
     assert c._split_reuse(c.steps[1], c._base_keys(c.steps)[1]) is None
-    assert not np.array_equal(c.evaluate(1, "quick").state.layers["stars"], down.layers["stars"])
+    fast = c.evaluate(1, "quick")
+    assert fast.views.get("fast_split")
     c.steps[0].params["smooth"] = smooth
     assert c._split_reuse(c.steps[1], c._base_keys(c.steps)[1]) is not None
     c.steps[1].params["grow"] = float(c.steps[1].params.get("grow", 1.0)) + 1   # 去星自己改了：一樣失效
@@ -329,3 +330,44 @@ def test_auto_edges_measured_at_full_resolution(monkeypatch):
         assert (y0 + p.shape[1]) * s <= 240 - bottom and (x0 + p.shape[2]) * s <= 320 - right
     inter = c.evaluate(0, "inter").state.layers["main"]       # 互動層＝快速層再縮小：一樣沒有壞邊
     assert inter[:, 0].min() > 0.005 and inter[:, :, 0].min() > 0.005
+
+
+def test_fast_star_split_when_only_upstream_changes(monkeypatch):
+    """去星沒改、只改上游：預覽沿用上次的洞，把輸入的變化分到兩層（不重新去星），結果跟真的重新去星很接近；
+    去星自己改了、或裁切改了，就真的重算。完整解析度一律真的去星。"""
+    from apu_astro.studio.tools import stars as tstars
+    calls = []
+    real = tstars.StarSplit.run
+    monkeypatch.setattr(tstars.StarSplit, "run", lambda self, *a, **k: calls.append(1) or real(self, *a, **k))
+    c = _small_chain(monkeypatch, steps=_branch_steps())
+    last = len(c.steps) - 1
+    c.evaluate(last, "quick")
+    assert len(calls) == 1
+    c.steps[0].params["smooth"] = 0.9                         # 上游（去光梯度）改了
+    r = c.evaluate(last, "quick")
+    assert len(calls) == 1 and c.cached(1, "quick").views.get("fast_split")
+    fresh = _small_chain(monkeypatch, steps=c.snapshot())
+    exact = fresh.evaluate(last, "quick").state.layers["main"]
+    assert np.abs(r.state.layers["main"] - exact).mean() * 255 < 0.5
+    calls.clear()
+    c.evaluate(last, "inter")                                 # 互動層：從快速層的基準縮小，也不重新去星
+    assert not calls
+    c.steps[1].params["grow"] = 4.0                           # 去星自己改了：真的重算
+    c.evaluate(last, "quick")
+    assert len(calls) == 1 and not c.cached(1, "quick").views.get("fast_split")
+    calls.clear()
+    c.evaluate(last, "full")                                  # 完整解析度：真的去星
+    assert len(calls) == 1
+
+
+def test_fast_star_split_not_used_after_geometry_change(monkeypatch):
+    from apu_astro.studio.tools import stars as tstars
+    calls = []
+    real = tstars.StarSplit.run
+    monkeypatch.setattr(tstars.StarSplit, "run", lambda self, *a, **k: calls.append(1) or real(self, *a, **k))
+    c = _small_chain(monkeypatch, steps=[ch.new_step("geometry")] + _branch_steps())
+    last = len(c.steps) - 1
+    c.evaluate(last, "quick")
+    c.steps[0].params["flip_h"] = True                        # 翻轉：形狀一樣，但星點位置變了
+    c.evaluate(last, "quick")
+    assert len(calls) == 2 and not c.cached(2, "quick").views.get("fast_split")

@@ -11,6 +11,9 @@
   NGC1499 預覽跟出圖差 17.6 階）
 - 去星：完整解析度算過後，結果縮小存起來（_split_full），去星和上游的參數都沒變（輸入鍵一樣）時快速層、互動層直接沿用；
   沿用時快速層、互動層的快取鍵加上記號，下游自動重算
+- 快速去星（_split_ref）：快速層、互動層真的去星過一次後，記下那次的輸入、兩層與洞；之後只改上游（去星本身、裁切旋轉
+  都沒變）時，用上次的洞把輸入的變化分到兩層（stars.transfer_split，0.1 秒，成品差 0.03 階以內），不用重新去星（5 秒）。
+  完整解析度一律真的去星，算完後預覽換成它的結果（_split_full），也拿它當下一次快速去星的基準
 - 去星把一層分成 starless／stars 兩層，後面的步驟各自選要作用在哪一層，合成星點再合回一層
 - 分支各算各的：去星之後只作用在一層的步驟，鍵只看那一層的歷史（_key_info）；結果另外存一份單層快取（_layer_cache），
   改了星點分支，無星圖的步驟直接拿上次的那一層（反過來也一樣），不用重算。停用的步驟不算進鍵
@@ -109,6 +112,24 @@ def default_steps(color: bool, narrowband: str | None = None) -> list[Step]:
         new_step("denoise", "starless", amount=0.3, luminance=0.8, chroma=1.2),
         new_step("star_merge", saturation=0.8 if narrowband else 1.2, demagenta=0.8 if narrowband else 0.0),
     ]
+    return steps
+
+
+
+def apu_steps(color: bool, narrowband: str | None = None) -> list[Step]:
+    """阿噗流程（2026-11-26 使用者定的）：AI 降噪移到去星之後、只做無星圖，拿掉無星圖的第一次降噪（0.5）。
+    星點層不經過 AI，去星在原本的影像上找星。沒有 AI 模型時跟標準一樣（保留那次降噪）。
+    其他步驟、參數與標準（default_steps）相同。"""
+    from .tools import ai as tai
+    steps = default_steps(color, narrowband)
+    if not tai.available():
+        return steps
+    steps = [s for s in steps if s.kind != "ai_denoise"]
+    split = next(i for i, s in enumerate(steps) if s.kind == "star_split")
+    first = steps[split + 1]
+    if first.kind == "denoise" and first.layer == "starless":
+        del steps[split + 1]
+    steps.insert(split + 1, new_step("ai_denoise", "starless"))
     return steps
 
 
@@ -264,6 +285,8 @@ class Chain:
         # (第幾步的輸入鍵, 顯示的層) → ("full"／"quick", 顯示用自動拉伸的參數)
         self._disp_memo: OrderedDict[tuple, tuple] = OrderedDict()
         self._split_full: dict[str, tuple[str, State]] = {}       # 去星步驟 id → (輸入鍵, 完整解析度結果縮到快速層)
+        # (解析度, 去星步驟 id) → 快速去星的基準：{"part", "geo", "phase", "input", "starless", "stars", "holes", "views"}
+        self._split_ref: dict[tuple[str, str], dict] = {}
         self._full_keys: OrderedDict[str, None] = OrderedDict()    # 完整解析度算過的步驟鍵
         self.source_revision = 0
         self.region: tuple[int, int, int, int] | None = None    # 預覽區（來源影像的座標 y0, x0, y1, x1）
@@ -285,6 +308,7 @@ class Chain:
             self._stats.clear()
             self._disp_memo.clear()
             self._split_full.clear()
+            self._split_ref.clear()
             self._full_keys.clear()
 
     def source_changed(self) -> None:
@@ -583,6 +607,10 @@ class Chain:
                 state = reuse if res == "quick" else _downsample_state(reuse, INTER_FACTOR)
             elif step.enabled and (lhit := self._layer_hit(res, step, plan[i], info["own"][i], state)) is not None:
                 state, views = lhit           # 只動一層、那一層的輸入和參數都沒變（另一個分支改了）：直接沿用
+            elif res in ("quick", "inter") and (fast := self._split_fast(res, steps, i, state)) is not None:
+                t0 = time.perf_counter()      # 快速去星：上游改了、去星本身沒改，沿用上次的洞
+                state, views = fast
+                timings.append((i, step.kind, time.perf_counter() - t0))
             elif step.enabled:
                 tool = get(step.kind)
                 in_key = info["in_key"][i]
@@ -616,6 +644,7 @@ class Chain:
                     ctx.full_input = self.source.image
                 progress(i / (upto + 1), step.kind)
                 t0 = time.perf_counter()
+                inp = state
                 try:
                     state = tool.run(state, step.params, step.layer, step.mask, ctx)
                 except papi.Cancelled as exc:
@@ -623,6 +652,8 @@ class Chain:
                 timings.append((i, step.kind, time.perf_counter() - t0))
                 with self._lock:
                     self._analysis[akey] = (in_key, acache)
+                    if step.kind == "star_split" and res in ("quick", "inter"):
+                        self._keep_split_ref(res, steps, i, inp, state, views)
                     if plan[i] and len(plan[i]) == 1 and plan[i][0] in state.layers:
                         name = plan[i][0]
                         self._layer_cache[(res, step.id)] = (info["own"][i], state.layers[name], state.phase.get(name),
@@ -635,13 +666,68 @@ class Chain:
                 if res == "full":
                     self._mark_full(base[i])
                     if step.enabled and step.kind == "star_split" and self.source is not None:
-                        self._split_full[step.id] = (base[i], _downsample_state(state, self.quick_factor()))
+                        small = _downsample_state(state, self.quick_factor())
+                        self._split_full[step.id] = (base[i], small)
+                        q_in = self._quick_input(i, qkeys, required=False)
+                        holes = views.get("holes")
+                        if q_in is not None and holes is not None:
+                            holes = _downsample(np.asarray(holes, np.float32)[None], self.quick_factor())[0] > 0
+                            self._keep_split_ref("quick", steps, i, q_in, small, {**views, "holes": holes})
         if res == "full":
             with self._lock:
                 for i in range(0, start + 1):
                     self._mark_full(base[i])
         progress(1.0, "")
         return Result(state, views, upto, res, timings)
+
+    @staticmethod
+    def _geo_part(steps: list[Step], index: int) -> tuple:
+        """第 index 步之前的裁切、旋轉（變了的話星點的位置跟著變，快速去星不能用）。"""
+        return tuple(s.key_part() for s in steps[:index] if s.enabled and s.kind == "geometry")
+
+    def _keep_split_ref(self, res: str, steps: list[Step], i: int, inp: State, out: State, views: dict) -> None:
+        """記下這次真的去星（或完整解析度縮小）的結果，當之後快速去星的基準。"""
+        holes = views.get("holes")
+        if inp.separated or "main" not in inp.layers or not out.separated or holes is None:
+            return
+        img = ops.planes(inp.layers["main"])
+        holes = np.asarray(holes, bool)
+        if any(a.shape[-2:] != img.shape[-2:] for a in (out.layers["starless"], out.layers["stars"], holes)):
+            return
+        step = steps[i]
+        self._split_ref[(res, step.id)] = {
+            "part": step.key_part(), "geo": self._geo_part(steps, i), "phase": inp.phase.get("main", "linear"),
+            "input": img, "starless": ops.planes(out.layers["starless"]), "stars": ops.planes(out.layers["stars"]),
+            "holes": holes, "views": {k: v for k, v in views.items() if k != "holes"}}
+        if res == "quick":
+            self._split_ref.pop(("inter", step.id), None)     # 互動層的從新的快速層基準重新縮
+
+    def _split_fast(self, res: str, steps: list[Step], i: int, state: State) -> tuple[State, dict] | None:
+        """快速去星：這一步是去星、參數和上游的裁切旋轉都跟基準一樣，只是輸入變了 → (結果, views)；不能用時 None。"""
+        step = steps[i]
+        if not step.enabled or step.kind != "star_split" or state.separated or "main" not in state.layers:
+            return None
+        with self._lock:
+            ref = self._split_ref.get((res, step.id))
+            if ref is None and res == "inter" and (q := self._split_ref.get(("quick", step.id))) is not None:
+                f = INTER_FACTOR
+                ref = {**q, "input": _downsample(q["input"], f), "starless": _downsample(q["starless"], f),
+                       "stars": _downsample(q["stars"], f),
+                       "holes": _downsample(q["holes"].astype(np.float32)[None], f)[0] > 0}
+                self._split_ref[("inter", step.id)] = ref
+        if ref is None or ref["part"] != step.key_part() or ref["geo"] != self._geo_part(steps, i):
+            return None
+        img = ops.planes(state.layers["main"])
+        if img.shape != ref["input"].shape or state.phase.get("main", "linear") != ref["phase"]:
+            return None
+        from .tools import stars as tstars
+        starless, stars = tstars.transfer_split(ref["input"], ref["starless"], ref["stars"], ref["holes"], img)
+        out = state.copy()
+        out.layers = {"starless": starless, "stars": stars}
+        out.phase = {"starless": ref["phase"], "stars": ref["phase"]}
+        notes = state.notes.get("main", {})
+        out.notes = {"starless": dict(notes), "stars": dict(notes)}
+        return out, {**ref["views"], "holes": ref["holes"], "fast_split": True}
 
     def _layer_hit(self, res: str, step: Step, target, own_key: str, state: State) -> tuple[State, dict] | None:
         """單層快取：這一步只動一層、那一層的鍵跟上次一樣 → 輸入狀態換上那一層的結果。"""

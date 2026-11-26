@@ -51,6 +51,7 @@ def main() -> int:
     ap.add_argument("image", type=Path)
     ap.add_argument("--full", action="store_true", help="也量完整解析度（大圖要好幾分鐘）")
     ap.add_argument("--repeat", type=int, default=1, help="每項量幾次取中位數")
+    ap.add_argument("--apu", action="store_true", help="用阿噗流程的步驟（預設是標準）")
     args = ap.parse_args()
 
     t0 = time.perf_counter()
@@ -59,7 +60,7 @@ def main() -> int:
           f"（{'彩色' if src.color else '單色'}，濾鏡 {src.narrowband or '寬頻'}）")
     chain = ch.Chain()
     chain.set_source(src)
-    chain.steps = ch.default_steps(src.color, src.narrowband)
+    chain.steps = (ch.apu_steps if args.apu else ch.default_steps)(src.color, src.narrowband)
     steps = chain.steps
     last = len(steps) - 1
     print(f"快速層縮小 {chain.quick_factor()} 倍，互動層再縮 {ch.INTER_FACTOR} 倍（互動層{'有' if chain.inter_ok() else '不'}用）")

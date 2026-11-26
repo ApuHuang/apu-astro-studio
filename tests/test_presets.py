@@ -18,11 +18,23 @@ def _kinds(steps, idx):
     return [(steps[i].kind, steps[i].layer) for i in idx]
 
 
-def test_standard_and_apu_use_the_same_steps():
-    """標準只是介面摺疊：步驟跟阿噗流程（＝0.1.x 的建議流程）完全一樣，成品不變。"""
-    a = presets.template(presets.STANDARD, True, None)
-    b = presets.template(presets.APU, True, None)
-    assert presets.same_steps(a, b) and presets.same_steps(a, ch.default_steps(True))
+def test_apu_preset_moves_ai_denoise_after_star_removal(monkeypatch):
+    """阿噗流程（2026-11-26）：AI 降噪在去星後、只做無星圖，拿掉無星圖第一次降噪；其他跟標準一樣。標準不動。"""
+    from apu_astro.studio.tools import ai as tai
+    monkeypatch.setattr(tai, "available", lambda: True)
+    std = presets.template(presets.STANDARD, True, None)
+    apu = presets.template(presets.APU, True, None)
+    assert presets.same_steps(std, ch.default_steps(True))
+    kinds = [(s.kind, s.layer) for s in apu]
+    split = kinds.index(("star_split", "auto"))
+    assert ("ai_denoise", "auto") not in kinds[:split]
+    assert kinds[split + 1] == ("ai_denoise", "starless")
+    assert [s.params.get("amount") for s in apu if s.kind == "denoise"] == [0.3]
+    rest = [s for s in std if s.kind != "ai_denoise" and not (s.kind == "denoise" and s.params.get("amount") == 0.5)]
+    assert presets.same_steps([s for s in apu if s.kind != "ai_denoise"], rest)
+    # 沒有 AI 模型：跟標準一樣（保留那次降噪）
+    monkeypatch.setattr(tai, "available", lambda: False)
+    assert presets.same_steps(presets.template(presets.APU, True, None), ch.default_steps(True))
     assert presets.view_of(presets.STANDARD) == "simple" and presets.view_of(presets.APU) == "full"
 
 
@@ -153,7 +165,7 @@ def test_preset_switch_save_delete(app, window, tmp_path, monkeypatch):
     monkeypatch.setattr(page, "_confirm", lambda text: True)
     page._preset_action("choose:" + presets.APU)
     assert page.preset == presets.APU and page.view_kind == "full"
-    assert presets.same_steps(page.chain.steps, ch.default_steps(True))
+    assert presets.same_steps(page.chain.steps, ch.apu_steps(True))
     assert load_settings().get("studio_preset") == presets.APU
     # 存成自訂預設集
     page.chain.steps[1].params["smooth"] = 0.7

@@ -1093,6 +1093,22 @@ def smooth_star_colour(stars: np.ndarray, sigma: float) -> np.ndarray:
     return (L[None] * ratios).astype(np.float32)
 
 
+TRANSFER_SIGMA = 2.0   # 快速去星：洞裡的變化用洞外幾 px（這個解析度）的平均補
+
+
+def transfer_split(old_input: np.ndarray, starless: np.ndarray, stars: np.ndarray, holes: np.ndarray,
+                   new_input: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """快速去星（上游改了、去星本身沒改時，預覽用）：沿用上次去星的洞（星點範圍），只把輸入的變化 D 分到兩層——
+    洞外整個給無星圖；洞裡用洞外的 D 平滑補進無星圖，剩下的（星點本身的變化）給星點層。
+    上游的步驟（去光梯度、校色、反摺積）對這兩層的影響本來就是這樣分的：大範圍的變化在無星圖、星點上的在星點層。
+    NGC1499 快速層：去光梯度 4→2 階、校色強度、反摺積開關，成品跟真的重新去星差 0.01～0.03 階（p99 0.4），
+    0.1 秒（重新去星 5 秒）。完整解析度一律真的去星。"""
+    D = (new_input - old_input).astype(np.float32)
+    filled = np.where(holes[None], _masked_blur(D, ~holes, TRANSFER_SIGMA), D)
+    return ((starless + filled).astype(np.float32),
+            np.maximum(stars + (D - filled), 0).astype(np.float32))
+
+
 class StarSplit(Tool):
     kind = "star_split"
     title = T("去星", "Star Removal")
