@@ -236,6 +236,13 @@ def test_view_shows_final_result_unless_inspecting(app, window, tmp_path):
     assert page._view_index() == last
     page.refresh_view()
     assert page.image.label_text.startswith("成品") and "第 3 步" in page.image.label_text
+    # 拖滑桿：先看這一步（只算到這一步），放手後成品算好了換回成品
+    page.chain.steps[2].params["strength"] = 0.7
+    page.schedule()
+    assert page._view_index() == 2
+    pump(app, 60, lambda: not page._quick_timer.isActive() and page._job is None
+         and page.chain.cached(last, "quick") is not None)
+    assert page._view_index() == last
     page.view_mode.set("compare")
     assert page._view_index() == 2
     page.view_mode.set("result")

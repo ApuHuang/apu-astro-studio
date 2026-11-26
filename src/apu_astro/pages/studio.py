@@ -1232,7 +1232,7 @@ class StudioPage(Page):
         self._inter_pending = False
         if not self._quick_timer.isActive():    # 已經放手（快速層接手了）
             return
-        index = len(self.chain.steps) - 1      # 一律算到成品（畫面顯示成品；看單一步時它也在路上）
+        index = self.selected                  # 拖曳中只算到這一步（畫面先看這一步，放手後才算成品）
         if index < 0 or self.chain.cached(index, "quick") is not None:
             return
         self._inter_started = time.time()
@@ -1243,9 +1243,18 @@ class StudioPage(Page):
         選哪一步只決定右邊調哪一步。要看這一步本身時才顯示選到的那一步（_inspecting）；裁切時顯示裁切前。"""
         if self._tool_mode == "crop":
             return self.selected - 1
-        if self._inspecting():
+        if self._inspecting() or self._showing_live_step():
             return self.selected
         return len(self.chain.steps) - 1
+
+    def _showing_live_step(self) -> bool:
+        """拖滑桿時先看這一步（每格只算到這一步，比算到成品快很多）；放手後成品算好了才換回成品。"""
+        last = len(self.chain.steps) - 1
+        if self.selected < 0 or self.selected >= last or self.chain.source is None:
+            return False
+        if self._quick_timer.isActive():
+            return True
+        return self._result_for(last) is None and self._result_for(self.selected) is not None
 
     def _inspecting(self) -> bool:
         """要看選到那一步本身：選來源、對照前後、遮罩、去光梯度的子檢視（取樣、背景模型、扣掉的）、看無星圖／星點層。"""
@@ -1261,7 +1270,9 @@ class StudioPage(Page):
     def _request(self, res: str) -> None:
         if self.chain.source is None:
             return
-        index = len(self.chain.steps) - 1      # 一律算到成品（畫面顯示成品；看單一步時它也在路上）
+        # 拖曳中（互動層，或小圖拖曳中的快速層）只算到選到的那一步；其他一律算到成品
+        live = res == "inter" or (res == "quick" and self._quick_timer.isActive())
+        index = max(self._view_index(), self.selected) if live else len(self.chain.steps) - 1
         if index < 0:
             self.refresh_view()
             return
@@ -1500,6 +1511,8 @@ class StudioPage(Page):
             no = presets.display_numbers(self.chain.steps)[index]
             parts.append(str(T(f"第 {no} 步", f"Step {no}")) + " " +
                          (step.label or str(tools_mod.get(step.kind).title)))
+            if index == self.selected and not self._inspecting() and self._showing_live_step():
+                parts.append(str(T("成品算好後換回成品", "switches to the final result when ready")))
         mode = self.view_mode.get()
         if mode == "compare":
             parts.append(str(T("對照前後", "Before/after")))
