@@ -180,7 +180,8 @@ class Tool:
         if not state.separated:
             return ["main"]
         if layer == "auto":
-            return [self.auto_layer] if self.auto_layer != "both" else ["starless", "stars"]
+            # auto_layer "main"（整張影像的工具，例如雙峰分離、校色）放在去星後面：兩層都做（以前找不到 main 會當掉）
+            return [self.auto_layer] if self.auto_layer not in ("both", "main") else ["starless", "stars"]
         if layer == "main":
             return ["starless", "stars"]
         return [layer] if layer in state.layers else ["starless"]

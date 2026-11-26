@@ -122,7 +122,7 @@ def branch_of(steps: list[ch.Step]) -> list[str | None]:
             out.append("both")
         else:
             auto = get(s.kind).auto_layer
-            out.append("both" if auto == "both" else auto if auto in ("starless", "stars") else "starless")
+            out.append("both" if auto in ("both", "main") else auto if auto in ("starless", "stars") else "starless")
     return out
 
 

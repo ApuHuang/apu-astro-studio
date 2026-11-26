@@ -224,3 +224,43 @@ def test_save_project_writes_preset(app, window, tmp_path, monkeypatch):
     assert data["format"] == "apu-astro-studio/2" and data["preset"] == "standard" and data["view"] == "simple"
     if page._job:
         page._job.cancelled.set()
+
+
+def test_view_shows_final_result_unless_inspecting(app, window, tmp_path):
+    """畫面一律顯示成品（2026-11-26）：選哪一步只決定調哪一步；對照前後、看無星圖時才顯示選到的那一步。"""
+    page = _open(app, window, tmp_path, presets.APU)
+    last = len(page.chain.steps) - 1
+    split = next(i for i, s in enumerate(page.chain.steps) if s.kind == "star_split")
+    page.select(2)
+    pump(app, 0.3)
+    assert page._view_index() == last
+    page.refresh_view()
+    assert page.image.label_text.startswith("成品") and "第 3 步" in page.image.label_text
+    page.view_mode.set("compare")
+    assert page._view_index() == 2
+    page.view_mode.set("result")
+    page.select(split + 1)                       # 去星後的步驟：可以切到無星圖看它
+    pump(app, 0.3)
+    assert page.layer_seg.isVisibleTo(page) and page._view_index() == last
+    page.layer_view.set("starless")
+    assert page._view_index() == split + 1
+    page.layer_view.set("combined")
+    assert page._view_index() == last
+    if page._job:
+        page._job.cancelled.set()
+
+
+def test_dualband_goes_before_star_removal_and_works_after_it(app, window, tmp_path):
+    page = _open(app, window, tmp_path, presets.APU)
+    split = next(i for i, s in enumerate(page.chain.steps) if s.kind == "star_split")
+    page.select(split + 1)
+    page.add_step("dualband")
+    assert page.chain.steps[split].kind == "dualband" and page.chain.steps[split + 1].kind == "star_split"
+    if page._job:
+        page._job.cancelled.set()
+    # 有人手動放在去星後面：兩層都做，不會當掉
+    c = _chain()
+    c.steps = [ch.new_step("star_split"), ch.new_step("dualband"), ch.new_step("star_merge")]
+    r = c.evaluate(2, "quick")
+    assert r.state.layers["main"].shape[0] == 3
+    assert presets.branch_of(c.steps)[1] == "both"

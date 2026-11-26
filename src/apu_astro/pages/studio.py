@@ -492,6 +492,11 @@ class StudioPage(Page):
         if sep_before and kind in ("denoise", "color_grade", "curves", "sharpen", "stretch"):
             step.layer = "starless"
         at = self.selected + 1
+        if kind == "dualband":
+            # 雙峰分離在拉伸前、去星前做：選到的步驟在去星之後的話，放到去星前面
+            split = next((i for i, s in enumerate(self.chain.steps) if s.kind == "star_split" and s.enabled), None)
+            if split is not None and at > split:
+                at = split
         self.chain.steps.insert(at, step)
         if kind == "dualband":
             # 雙峰分離後是 HOO，後面的校色（依星點顏色白平衡）不適用：關掉（還在清單裡，要的話自己打開）
@@ -1227,22 +1232,36 @@ class StudioPage(Page):
         self._inter_pending = False
         if not self._quick_timer.isActive():    # 已經放手（快速層接手了）
             return
-        index = max(self._view_index(), self.selected)
+        index = len(self.chain.steps) - 1      # 一律算到成品（畫面顯示成品；看單一步時它也在路上）
         if index < 0 or self.chain.cached(index, "quick") is not None:
             return
         self._inter_started = time.time()
         self._request(self._live_res())
 
     def _view_index(self) -> int:
-        """畫面要顯示第幾步的結果（裁切時顯示裁切前）。"""
+        """畫面要顯示第幾步的結果。平常一律顯示成品（最後一步；2026-11-26 使用者定的「畫面保持最終呈現效果」），
+        選哪一步只決定右邊調哪一步。要看這一步本身時才顯示選到的那一步（_inspecting）；裁切時顯示裁切前。"""
         if self._tool_mode == "crop":
             return self.selected - 1
-        return self.selected
+        if self._inspecting():
+            return self.selected
+        return len(self.chain.steps) - 1
+
+    def _inspecting(self) -> bool:
+        """要看選到那一步本身：選來源、對照前後、遮罩、去光梯度的子檢視（取樣、背景模型、扣掉的）、看無星圖／星點層。"""
+        step = self.current_step()
+        if step is None:
+            return True
+        if self.view_mode.get() in ("compare", "mask"):
+            return True
+        if step.kind == "gradient" and step.params.get("view", "result") != "result":
+            return True
+        return self.layer_view.get() != "combined" and self._separated_before(self.selected + 1)
 
     def _request(self, res: str) -> None:
         if self.chain.source is None:
             return
-        index = max(self._view_index(), self.selected)
+        index = len(self.chain.steps) - 1      # 一律算到成品（畫面顯示成品；看單一步時它也在路上）
         if index < 0:
             self.refresh_view()
             return
@@ -1260,7 +1279,8 @@ class StudioPage(Page):
         post = self.bridge.post
         self._busy_since = time.time()
 
-        cheap = 0 <= index < len(steps) and tools_mod.get(steps[index].kind).cost == "cheap"
+        sel = self.selected
+        cheap = 0 <= sel < len(steps) and tools_mod.get(steps[sel].kind).cost == "cheap"
 
         def work() -> None:
             try:
@@ -1410,7 +1430,8 @@ class StudioPage(Page):
             return
         step = self.current_step()
         scale = self.chain.scale(r.res)
-        self.layer_seg.setVisible(r.state.separated)
+        # 圖層切換：顯示的結果是分層的，或選到的步驟在去星後（切到無星圖／星點層就改看那一步）
+        self.layer_seg.setVisible(r.state.separated or self._separated_before(self.selected + 1))
         t0 = time.perf_counter()
         disp = self.chain.display(r, self.layer_view.get())
         self._display_ms = (time.perf_counter() - t0) * 1000
@@ -1463,10 +1484,18 @@ class StudioPage(Page):
         step = self.chain.steps[index] if 0 <= index < len(self.chain.steps) else None
         if step is None:
             parts.append(str(T("來源", "Source")))
+        elif self.stage is not None and self._tool_mode != "crop" and index != self.selected:
+            parts.append(str(T("成品", "Final")) + "（" + str(T("調", "editing ")) + str(presets.STAGES[self.stage]) + "）")
         elif self.stage is not None and self._tool_mode != "crop":
             no = presets.display_numbers(self.chain.steps)[index]
             parts.append(f"{presets.STAGES[self.stage]}（" + str(T(f"到第 {no} 步", f"through step {no}"))
                          + "）")
+        elif index != self.selected and self._tool_mode != "crop" and 0 <= self.selected < len(self.chain.steps):
+            # 成品（選到的步驟不是最後一步）：註明現在在調哪一步
+            cur = self.chain.steps[self.selected]
+            no = presets.display_numbers(self.chain.steps)[self.selected]
+            parts.append(str(T("成品", "Final")) + "（" + str(T(f"調第 {no} 步 ", f"editing step {no} "))
+                         + (cur.label or str(tools_mod.get(cur.kind).title)) + "）")
         else:
             no = presets.display_numbers(self.chain.steps)[index]
             parts.append(str(T(f"第 {no} 步", f"Step {no}")) + " " +
