@@ -176,6 +176,37 @@ def neighbour_in_branch(steps: list[ch.Step], index: int, d: int) -> int | None:
     return int(order[k][1])
 
 
+LIVE, PREVIEW, BAKED = "live", "preview", "baked"
+LAYER_KIND_TEXT = {LIVE: T("即時", "Live"), PREVIEW: T("預覽", "Preview"), BAKED: T("烘焙", "Baked")}
+LAYER_KIND_HELP = {
+    LIVE: T("即時：輕的步驟，拖滑桿時畫面跟著變", "Live: light step, the image follows the slider"),
+    PREVIEW: T("預覽：在預覽解析度上算，放手後更新", "Preview: computed at preview resolution, updates on release"),
+    BAKED: T("烘焙：重的步驟，結果存起來；只有它自己或上面的步驟改了才重算",
+             "Baked: heavy step whose result is kept; recomputed only when it or a step above it changes")}
+
+
+def layer_kinds(steps: list[ch.Step]) -> list[str]:
+    """每一步在圖層清單上標哪一種：去星（含）之前是線性底圖、反摺積／AI 降噪／去星＝烘焙；輕的步驟＝即時；其他＝預覽。
+    沒有去星的話，第一次拉伸之前算線性底圖。"""
+    end = base_end(steps)
+    out = []
+    for i, s in enumerate(steps):
+        if i < end or s.kind in ("ai_denoise", "deconv", "star_split"):
+            out.append(BAKED)
+        elif get(s.kind).cost == "cheap":
+            out.append(LIVE)
+        else:
+            out.append(PREVIEW)
+    return out
+
+
+def base_end(steps: list[ch.Step]) -> int:
+    """線性底圖到第幾步（不含）：去星（含）之前；沒有去星時第一次拉伸之前。"""
+    kinds = [s.kind for s in steps]
+    split = next((i for i, s in enumerate(steps) if s.kind == "star_split" and s.enabled), None)
+    return split + 1 if split is not None else (kinds.index("stretch") if "stretch" in kinds else 0)
+
+
 def stage_of(steps: list[ch.Step]) -> list[int]:
     """每一步屬於哪個階段（0 線性處理、1 去星與拉伸、2 調色與細節、3 合成）。"""
     n = len(steps)

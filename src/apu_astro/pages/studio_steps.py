@@ -1,4 +1,10 @@
-"""後製工作室左邊的步驟清單：來源在最上面，下面是一步一步的處理；可以新增、複製、上下移、停用、刪除。
+"""後製工作室左邊的圖層清單：來源在最上面，下面是一步一步的處理；可以新增、複製、上下移、停用、刪除。
+
+0.3.0 改成圖層的樣子（設計稿 2026-11-25，清單維持由上往下：「雖然是圖層，其實是步驟」）：
+- 每一列左邊是眼睛（停用＝隱藏這個圖層），右邊標這一層是「即時」「預覽」「烘焙」（presets.layer_kinds）；
+  重算時正在算的那一列顯示「重算 N%」、後面的顯示「等待」
+- 分組：線性底圖（去星以前）、無星圖、星點、兩者；組名一列有分支顏色的條
+- 最下面一行：烘焙圖層幾個就緒、正在算哪一層
 
 兩種顯示（0.2.0）：
 - 完整（阿噗流程、自訂）：去星之後到合成星點之前的步驟依分支分組（無星圖／星點／兩者），組內縮排、左邊一條分支顏色的線；
@@ -23,9 +29,23 @@ from ..theme import D, fonts
 from ..ui.var import Var
 from ..ui.widgets import Switch, label
 
-BRANCH_TEXT = {"starless": T("無星圖分支", "Starless branch"), "stars": T("星點分支", "Stars branch"),
-               "both": T("兩個分支都作用", "Both branches")}
-BRANCH_COLOR = {"starless": "#5aa9ff", "stars": "#ffb347", "both": "#b58cff"}
+BRANCH_TEXT = {"starless": T("無星圖", "Starless"), "stars": T("星點", "Stars"),
+               "both": T("無星圖＋星點", "Starless + stars"), "base": T("線性底圖", "Linear base")}
+BRANCH_SUB = {"base": T("去星以前（拉伸前）", "Before star removal (linear)"),
+              "starless": T("去星後的無星圖", "Starless image after star removal"),
+              "stars": T("去星後的星點層", "Stars layer after star removal"),
+              "both": T("兩層都作用", "Applies to both layers")}
+BRANCH_COLOR = {"starless": "#5aa9ff", "stars": "#ffb347", "both": "#b58cff", "base": "#8a8a8a"}
+# 圖層種類的標籤顏色（設計稿）：(底色, 字色)
+KIND_STYLE = {presets.LIVE: ("#12352a", "#5fd3a0"), presets.PREVIEW: ("#3a2e12", "#f0c060"),
+              presets.BAKED: ("#2c2c2c", "#b5b5b5")}
+BUSY_STYLE = ("#1d3354", "#8fbaf5")
+WAIT_STYLE = ("#242424", "#8a8a8a")
+
+
+def _pill(text: str, style: tuple[str, str]) -> str:
+    return (f"QLabel {{ background: {style[0]}; color: {style[1]}; border-radius: 9px; padding: 1px 8px; }}"
+            if text else "QLabel { background: transparent; }")
 GROUPS = [
     (T("拉伸前", "Linear"), ["geometry", "dualband", "gradient", "color_cal", "deconv", "star_split", "ai_denoise", "denoise",
                             "stretch"]),
@@ -34,57 +54,106 @@ GROUPS = [
 
 
 class StepRow(QWidget):
+    """一個圖層（一步）：眼睛（顯示／隱藏＝啟用／停用）、圖示、名稱與說明、右邊的種類標籤（重算時換成進度）。"""
     toggled = Signal(bool)
 
     def __init__(self, number: str, icon: str, title: str, sub: str, enabled: bool | None, warn: bool = False,
-                 branch: str | None = None, indent: int = 0):
+                 branch: str | None = None, indent: int = 0, kind: str | None = None):
         super().__init__()
         self.branch = branch
+        self.kind = kind
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(8 + indent, 4, 8, 4)
-        lay.setSpacing(8)
-        n = label(number, D.tertiary, 8, mono=True)
-        n.setFixedWidth(16)
+        lay.setSpacing(6)
+        on = enabled is not False
+        self.eye = None
+        if enabled is not None:
+            self.var = Var(bool(enabled))
+            eye = QPushButton()
+            eye.setFlat(True)
+            eye.setFixedSize(24, 24)
+            eye.setIconSize(QSize(16, 16))
+            eye.setCursor(Qt.CursorShape.PointingHandCursor)
+            eye.setStyleSheet("QPushButton { background: transparent; border: none; }")
+            eye.clicked.connect(lambda: self.var.set(not self.var.get()))
+            self.eye = eye
+            self._eye_changed(bool(enabled), emit=False)
+            self.var.subscribe(self._eye_changed, self)
+            lay.addWidget(eye)
+        else:
+            sp = QLabel()
+            sp.setFixedWidth(24)
+            lay.addWidget(sp)
+        n = label(number, D.tertiary, 7.5, mono=True)
+        n.setFixedWidth(14)
         lay.addWidget(n)
         ic = QLabel()
-        ic.setPixmap(icons.pixmap(icon, D.label if enabled is not False else D.disabled, 18))
+        ic.setPixmap(icons.pixmap(icon, D.label if on else D.disabled, 18))
         ic.setStyleSheet("background: transparent;")
         lay.addWidget(ic)
         box = QVBoxLayout()
         box.setSpacing(0)
-        t = label(title, D.label if enabled is not False else D.disabled, 9)
-        box.addWidget(t)
+        box.addWidget(label(title, D.label if on else D.disabled, 9))
         if sub:
             box.addWidget(label(sub, D.beta if warn else D.secondary, 7.5))
         lay.addLayout(box, 1)
-        self.switch = None
-        if enabled is not None:
-            self.var = Var(bool(enabled))
-            self.switch = Switch(self.var)
-            self.switch.setFixedSize(26, 15)
-            self.var.subscribe(self.toggled.emit, self)
-            lay.addWidget(self.switch)
+        self.badge = label("", D.secondary, 7.5)
+        self.badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.badge.setFixedHeight(18)
+        # 寬度固定成放得下最長的字（「重算 100%」），換字時不用重新排版，各列的標籤也對齊
+        fm = self.badge.fontMetrics()
+        self.badge.setFixedWidth(max(fm.horizontalAdvance(str(T("重算 100%", "Updating 100%"))),
+                                     fm.horizontalAdvance(str(T("等待", "Waiting")))) + 18)
+        lay.addWidget(self.badge)
+        self.set_state(None)
+
+    def _eye_changed(self, on: bool, emit: bool = True) -> None:
+        self.eye.setIcon(icons.icon("eye" if on else "eye-off", D.label if on else D.tertiary, 16))
+        self.eye.setToolTip(str(T("隱藏這個圖層（停用這一步）", "Hide this layer (disable the step)") if on
+                                else T("顯示這個圖層（啟用這一步）", "Show this layer (enable the step)")))
+        if emit:
+            self.toggled.emit(on)
+
+    def set_state(self, state: str | None, frac: float = 0.0) -> None:
+        """右邊的標籤：None＝圖層種類；"busy"＝正在重算（進度）；"wait"＝等上面的算完。"""
+        if state == "busy":
+            text, style = str(T(f"重算 {int(frac * 100)}%", f"Updating {int(frac * 100)}%")), BUSY_STYLE
+        elif state == "wait":
+            text, style = str(T("等待", "Waiting")), WAIT_STYLE
+        elif self.kind in KIND_STYLE:
+            text, style = str(presets.LAYER_KIND_TEXT[self.kind]), KIND_STYLE[self.kind]
+            self.badge.setToolTip(str(presets.LAYER_KIND_HELP[self.kind]))
+        else:
+            text, style = "", WAIT_STYLE
+        self.badge.setText(text)
+        self.badge.setStyleSheet(_pill(text, style))
 
     def paintEvent(self, e) -> None:  # noqa: N802
         super().paintEvent(e)
         if self.branch in BRANCH_COLOR:   # 分支：左邊一條顏色的線
             p = QPainter(self)
-            p.fillRect(6, 2, 3, self.height() - 4, QColor(BRANCH_COLOR[self.branch]))
+            p.fillRect(4, 2, 3, self.height() - 4, QColor(BRANCH_COLOR[self.branch]))
 
 
 class HeaderRow(QWidget):
-    """分支的組名（不能選）。"""
+    """群組的組名（不能選）：分支顏色的條、名稱、說明。"""
 
     def __init__(self, branch: str):
         super().__init__()
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setObjectName("LayerGroup")
+        self.setStyleSheet("QWidget#LayerGroup { background: #262626; border-radius: 8px; }")
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(8, 6, 8, 0)
-        dot = QLabel()
-        dot.setFixedSize(8, 8)
-        dot.setStyleSheet(f"background: {BRANCH_COLOR[branch]}; border-radius: 4px;")
-        lay.addWidget(dot)
-        lay.addWidget(label(str(BRANCH_TEXT[branch]), BRANCH_COLOR[branch], 8, bold=True), 1)
+        lay.setContentsMargins(10, 2, 10, 2)
+        lay.setSpacing(8)
+        bar = QLabel()
+        bar.setFixedSize(4, 18)
+        bar.setStyleSheet(f"background: {BRANCH_COLOR[branch]}; border-radius: 2px;")
+        lay.addWidget(bar)
+        lay.addWidget(label(str(BRANCH_TEXT[branch]), D.label, 8.5, bold=True))
+        lay.addStretch(1)
+        lay.addWidget(label(str(BRANCH_SUB[branch]), D.secondary, 7.5))
 
 
 class StageRow(QWidget):
@@ -133,7 +202,7 @@ class StepPanel(QFrame):
         lay.setContentsMargins(8, 10, 8, 8)
         lay.setSpacing(6)
         head = QHBoxLayout()
-        head.addWidget(label(str(T("處理步驟", "Steps")), D.label, 9.5, bold=True), 1)
+        head.addWidget(label(str(T("圖層", "Layers")), D.label, 9.5, bold=True), 1)
         self.preset_btn = QPushButton(str(presets.title_of(presets.STANDARD)))
         self.preset_btn.setToolTip(str(T("預設集：標準（4 個階段、關鍵滑桿）、阿噗流程（全部步驟），或自己存的",
                                          "Preset: Standard (4 stages, key sliders), APU workflow (every step), "
@@ -142,6 +211,23 @@ class StepPanel(QFrame):
         self.preset_btn.setMenu(self.preset_menu)
         head.addWidget(self.preset_btn)
         lay.addLayout(head)
+        legend = QHBoxLayout()
+        legend.setContentsMargins(2, 0, 2, 0)
+        legend.setSpacing(10)
+        for kind in (presets.LIVE, presets.PREVIEW, presets.BAKED):
+            dot = QLabel()
+            dot.setFixedSize(8, 8)
+            radius = 2 if kind == presets.BAKED else 4
+            dot.setStyleSheet(f"background: {KIND_STYLE[kind][1]}; border-radius: {radius}px;")
+            item = QHBoxLayout()
+            item.setSpacing(4)
+            item.addWidget(dot)
+            text = label(str(presets.LAYER_KIND_TEXT[kind]), D.secondary, 7.5)
+            text.setToolTip(str(presets.LAYER_KIND_HELP[kind]))
+            item.addWidget(text)
+            legend.addLayout(item)
+        legend.addStretch(1)
+        lay.addLayout(legend)
         self.list = QListWidget()
         self.list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.list.setStyleSheet(
@@ -164,6 +250,13 @@ class StepPanel(QFrame):
             bar.addWidget(b)
         bar.addStretch(1)
         lay.addLayout(bar)
+        self.status = label("", D.secondary, 7.5)
+        self.status.setWordWrap(True)
+        lay.addWidget(self.status)
+        self.rows: dict[int, StepRow] = {}
+        self.ready: set[int] = set()
+        self.running: tuple[int, float] | None = None
+        self._kinds: list[str] = []
         self.steps: list[Step] = []
         self.source_title = ""
         self.source_sub = ""
@@ -232,6 +325,8 @@ class StepPanel(QFrame):
         self.stage = stage
         self.list.blockSignals(True)
         self.list.clear()
+        self.rows = {}
+        self._kinds = presets.layer_kinds(steps)
         self._add_row(StepRow("", "source", source_title or str(T("尚未開啟影像", "No image")), source_sub, None),
                       ("source", -1))
         if self.view == presets.VIEW_SIMPLE:
@@ -241,6 +336,39 @@ class StepPanel(QFrame):
         self.list.setCurrentRow(self._row_of(("stage", stage) if stage is not None else ("step", select)))
         self.list.blockSignals(False)
         self._update_buttons()
+        self._show_progress()
+
+    # ------------------------------------------------------------------ 重算狀態
+
+    def set_ready(self, ready: set[int]) -> None:
+        """哪幾步用目前的參數算好了（快速預覽）。"""
+        self.ready = set(ready)
+        self._show_progress()
+
+    def set_running(self, index: int | None, frac: float = 0.0) -> None:
+        """正在重算第 index 步（frac＝這一步的進度）；None＝沒在算。"""
+        self.running = None if index is None else (index, frac)
+        self._show_progress()
+
+    def _show_progress(self) -> None:
+        run = self.running
+        for i, row in self.rows.items():
+            if run is not None and i == run[0]:
+                row.set_state("busy", run[1])
+            elif run is not None and i > run[0] and self.steps[i].enabled and i not in self.ready:
+                row.set_state("wait")
+            else:
+                row.set_state(None)
+        if not self.steps:
+            self.status.setText("")
+            return
+        baked = [i for i, k in enumerate(self._kinds) if k == presets.BAKED and self.steps[i].enabled]
+        n = sum(i in self.ready for i in baked)
+        text = str(T(f"烘焙圖層 {n}／{len(baked)} 就緒", f"Baked layers {n}/{len(baked)} ready"))
+        if run is not None and 0 <= run[0] < len(self.steps):
+            s = self.steps[run[0]]
+            text += " · " + str(T("重算中：", "Updating: ")) + (s.label or str(tools_mod.get(s.kind).title))
+        self.status.setText(text)
 
     def _step_row(self, i: int, branch: str | None, indent: int, merge: bool = False) -> StepRow:
         s = self.steps[i]
@@ -255,18 +383,26 @@ class StepPanel(QFrame):
         if s.mask.get("mode", "all") != "all":
             parts.append(str(T("有遮罩", "Masked")))
         number = presets.display_numbers(self.steps)[i]      # 照畫面順序編號（分支分組後也連續）
-        row = StepRow(str(number), tool.icon, title, " · ".join(parts), s.enabled, i in self.warn, branch, indent)
+        kinds = self._kinds if len(self._kinds) == len(self.steps) else presets.layer_kinds(self.steps)
+        row = StepRow(str(number), tool.icon, title, " · ".join(parts), s.enabled, i in self.warn, branch, indent,
+                      kinds[i])
         row.toggled.connect(lambda on, k=i: self._toggle(k, on))
+        self.rows[i] = row
         return row
 
     def _fill_full(self) -> None:
         br = presets.branch_of(self.steps)
+        end = presets.base_end(self.steps)
+        if end > 0:
+            self._add_row(HeaderRow("base"), ("header", "base"), 32, selectable=False)
         for row in presets.display_order(self.steps):
             if row[0] == "header":
-                self._add_row(HeaderRow(row[1]), ("header", row[1]), 24, selectable=False)
+                self._add_row(HeaderRow(row[1]), ("header", row[1]), 32, selectable=False)
             else:
                 i, branch = row[1], row[2]
-                self._add_row(self._step_row(i, branch, 10 if branch else 0, br[i] == "merge"), ("step", i))
+                base = branch is None and i < end
+                self._add_row(self._step_row(i, "base" if base else branch, 10 if branch or base else 0,
+                                             br[i] == "merge"), ("step", i))
 
     def _fill_simple(self) -> None:
         stages = presets.stage_of(self.steps)

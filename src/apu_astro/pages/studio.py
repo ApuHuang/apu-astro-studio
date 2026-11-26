@@ -475,6 +475,8 @@ class StudioPage(Page):
         self.steps_panel.set_presets(self.preset, sorted(self._custom_presets()))
         self.steps_panel.set_steps(self.chain.steps, src.title() if src else "", sub, self.selected, warn,
                                    self.view_kind, self.stage, self.expanded)
+        if getattr(self, "_job", None) is None:
+            self._update_layer_state()
 
     def _step_warnings(self) -> dict[int, list]:
         out = {}
@@ -1327,6 +1329,7 @@ class StudioPage(Page):
             return
         if res is None:
             self.image.set_busy(None)
+            self._update_layer_state()
             return
         name = str(RES_LABEL["region" if res.startswith("region:") else res])
         self.image.set_busy(name if frac is None or frac <= 0 else f"{name} {round(frac * 100)}%")
@@ -1347,6 +1350,12 @@ class StudioPage(Page):
                 self._set_busy(ev[4], float(ev[2]))
                 if ev[4] == "inter":
                     return
+                if ev[4] == "quick":
+                    # 圖層清單：正在算的那一層顯示進度（evaluate 回報的是整串的進度：(第幾步＋這一步的進度)／步數）
+                    pos = float(ev[2]) * (self._job.index + 1)
+                    i = min(int(pos), self._job.index)
+                    if ev[3]:
+                        self.steps_panel.set_running(i, pos - i)
                 self.progress = float(ev[2])
                 self.status_changed.emit()
                 self.rail_changed.emit()
@@ -1416,6 +1425,15 @@ class StudioPage(Page):
                         "wall": round(wall, 3) if wall is not None else None,
                         "steps": [[k, round(sec, 3)] for _i, k, sec in r.timings],
                         "display_ms": round(self._display_ms, 1)})
+
+    def _update_layer_state(self) -> None:
+        """圖層清單：沒在算了，更新哪幾層用目前的參數算好了。"""
+        if not hasattr(self, "steps_panel"):
+            return
+        self.steps_panel.set_running(None)
+        if self.chain.source is not None:
+            self.steps_panel.set_ready({i for i in range(len(self.chain.steps))
+                                        if self.chain.cached(i, "quick") is not None})
 
     def _fill_steps_soft(self) -> None:
         """有新的警告時才更新清單（重建清單會閃一下）。"""

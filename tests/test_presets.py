@@ -271,3 +271,31 @@ def test_dualband_goes_before_star_removal_and_works_after_it(app, window, tmp_p
     r = c.evaluate(2, "quick")
     assert r.state.layers["main"].shape[0] == 3
     assert presets.branch_of(c.steps)[1] == "both"
+
+
+def test_layer_list_eye_kinds_and_progress(app, window, tmp_path):
+    """圖層清單（0.3.0）：眼睛停用／啟用、即時／預覽／烘焙標籤、線性底圖分組、重算進度與烘焙就緒數。"""
+    page = _open(app, window, tmp_path, presets.APU)
+    panel = page.steps_panel
+    steps = page.chain.steps
+    rows = [panel.list.item(r).data(0x0100) for r in range(panel.list.count())]
+    assert ("header", "base") in rows
+    kinds = presets.layer_kinds(steps)
+    split = next(i for i, s in enumerate(steps) if s.kind == "star_split")
+    assert all(k == presets.BAKED for k in kinds[:split + 1])
+    stretch = next(i for i, s in enumerate(steps) if s.kind == "stretch")
+    assert kinds[stretch] == presets.LIVE and panel.rows[stretch].badge.text() == "即時"
+    sharpen = next(i for i, s in enumerate(steps) if s.kind == "sharpen")
+    assert kinds[sharpen] == presets.PREVIEW
+    assert "就緒" in panel.status.text()
+    panel.set_running(split, 0.5)
+    assert panel.rows[split].badge.text() == "重算 50%"
+    assert panel.rows[len(steps) - 1].badge.text() == "等待" or (len(steps) - 1) in panel.ready
+    panel.set_running(None)
+    assert panel.rows[split].badge.text() == "烘焙"
+    # 眼睛：按一下停用那一步
+    panel.rows[stretch].eye.click()
+    pump(app, 0.2)
+    assert not page.chain.steps[stretch].enabled
+    if page._job:
+        page._job.cancelled.set()
