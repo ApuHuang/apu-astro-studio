@@ -204,9 +204,11 @@ class StepPanel(QFrame):
         head = QHBoxLayout()
         head.addWidget(label(str(T("圖層", "Layers")), D.label, 9.5, bold=True), 1)
         self.preset_btn = QPushButton(str(presets.title_of(presets.STANDARD)))
-        self.preset_btn.setToolTip(str(T("預設集：標準（4 個階段、關鍵滑桿）、阿噗流程（全部步驟），或自己存的",
-                                         "Preset: Standard (4 stages, key sliders), APU workflow (every step), "
-                                         "or your own")))
+        self.preset_btn.setToolTip(str(T("預設集：標準（簡單快速，4 個階段、關鍵滑桿；開新影像都從這裡開始）、"
+                                         "阿噗流程（完整：反摺積、AI 降噪、降噪、銳化，比較慢），或自己存的",
+                                         "Preset: Standard (quick and simple, 4 stages, key sliders; every new image "
+                                         "starts here), APU workflow (full: deconvolution, AI and regular noise "
+                                         "reduction, sharpening; slower), or your own")))
         self.preset_menu = QMenu(self.preset_btn)
         self.preset_btn.setMenu(self.preset_menu)
         head.addWidget(self.preset_btn)

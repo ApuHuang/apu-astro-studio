@@ -24,7 +24,11 @@ def test_apu_preset_moves_ai_denoise_after_star_removal(monkeypatch):
     monkeypatch.setattr(tai, "available", lambda: True)
     std = presets.template(presets.STANDARD, True, None)
     apu = presets.template(presets.APU, True, None)
-    assert presets.same_steps(std, ch.default_steps(True))
+    assert presets.same_steps(std, ch.standard_steps(True))
+    # 標準（0.3.0 簡化）：沒有反摺積、AI、降噪、銳化
+    assert [s.kind for s in std] == ["geometry", "gradient", "color_cal", "star_split", "stretch", "stretch",
+                                     "color_grade", "star_merge"]
+    std = ch.default_steps(True)                      # 阿噗流程是從舊的建議流程改的
     kinds = [(s.kind, s.layer) for s in apu]
     split = kinds.index(("star_split", "auto"))
     assert ("ai_denoise", "auto") not in kinds[:split]
@@ -32,7 +36,7 @@ def test_apu_preset_moves_ai_denoise_after_star_removal(monkeypatch):
     assert [s.params.get("amount") for s in apu if s.kind == "denoise"] == [0.3]
     rest = [s for s in std if s.kind != "ai_denoise" and not (s.kind == "denoise" and s.params.get("amount") == 0.5)]
     assert presets.same_steps([s for s in apu if s.kind != "ai_denoise"], rest)
-    # 沒有 AI 模型：跟標準一樣（保留那次降噪）
+    # 沒有 AI 模型：跟舊的建議流程一樣（保留那次降噪）
     monkeypatch.setattr(tai, "available", lambda: False)
     assert presets.same_steps(presets.template(presets.APU, True, None), ch.default_steps(True))
     assert presets.view_of(presets.STANDARD) == "simple" and presets.view_of(presets.APU) == "full"
@@ -121,13 +125,18 @@ def test_custom_preset_dicts_roundtrip():
 
 
 def _open(app, window, tmp_path, preset):
-    save_settings(studio_preset=preset)
+    """開影像（一律從標準開始），要別的預設集再從選單選。"""
+    save_settings(studio_preset=presets.APU)          # 上次選過阿噗流程：開新影像還是標準
     p = tmp_path / "m.xisf"
     _write_xisf(p, _star_field())
     window.step.set("process")
     page = window.page("process")
     page.open_paths([p])
     pump(app, 30, lambda: page.chain.source is not None and not page.loading)
+    assert page.preset == presets.STANDARD
+    if preset != presets.STANDARD:
+        page._confirm = lambda text: True
+        page._preset_action("choose:" + preset)
     last = len(page.chain.steps) - 1
     pump(app, 60, lambda: page.chain.cached(last, "quick") is not None and page._job is None)
     return page

@@ -76,7 +76,7 @@ class StudioPage(Page):
         self.export_opts = export.ExportOptions(**{k: v for k, v in (st.get("studio_export") or {}).items()
                                                    if k in export.ExportOptions.__dataclass_fields__})
         self.project_path: Path | None = None
-        self.preset: str | None = st.get("studio_preset", presets.STANDARD)    # 目前的預設集（None＝舊專案／自訂）
+        self.preset: str | None = presets.STANDARD     # 目前的預設集（None＝舊專案／自訂）；開新影像一律從標準開始
         self.view_kind = presets.view_of(self.preset)                           # 清單：simple（4 階段）／full
         self.stage: int | None = None                                          # 簡易顯示選到的階段
         self.expanded: set[int] = set()
@@ -283,7 +283,8 @@ class StudioPage(Page):
             self.view_kind = meta.get("view") or presets.view_of(self.preset)
             self.chain.steps = steps
         else:
-            self.preset = load_settings().get("studio_preset", presets.STANDARD)
+            # 開新影像一律用標準（0.3.0 起不記住上次選的預設集；阿噗流程等要的時候從選單選）
+            self.preset = presets.STANDARD
             self.view_kind = self._preset_view(self.preset)
             self.chain.steps = presets.template(self.preset or presets.STANDARD, src.color, src.narrowband,
                                                 self._custom_presets())

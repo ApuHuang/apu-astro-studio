@@ -116,6 +116,27 @@ def default_steps(color: bool, narrowband: str | None = None) -> list[Step]:
 
 
 
+def standard_steps(color: bool, narrowband: str | None = None) -> list[Step]:
+    """標準（0.3.0 起，2026-11-28 使用者選的）：裁切 → 去光梯度 → 校色 → 去星 → 分開拉伸 → 調色 → 合成星點。
+    不做反摺積、AI 降噪、降噪、銳化（要的話用阿噗流程或自己加）。NGC1499 快速預覽：開檔第一次 15.9 秒（阿噗流程 21 秒），
+    之後改去光梯度 2.8、校色 1.6、拉伸 0.8 秒（阿噗流程 9.0、7.8、2.8 秒）。"""
+    steps = [new_step("geometry", auto_edges=True), new_step("gradient")]
+    if color:
+        cal = new_step("color_cal")
+        cal.enabled = narrowband is None
+        steps.append(cal)
+    steps += [
+        new_step("star_split"),
+        new_step("stretch", "starless", method="auto"),
+        new_step("stretch", "stars", method="arcsinh"),
+    ]
+    if color:
+        palette = {"SHO": "sho_gold", "HOO": "hoo"}.get(narrowband or "", "none")
+        steps.append(new_step("color_grade", "starless", palette=palette, vibrance=0.2))
+    steps.append(new_step("star_merge", saturation=0.8 if narrowband else 1.2, demagenta=0.8 if narrowband else 0.0))
+    return steps
+
+
 def apu_steps(color: bool, narrowband: str | None = None) -> list[Step]:
     """阿噗流程（2026-11-26 使用者定的）：AI 降噪移到去星之後、只做無星圖，拿掉無星圖的第一次降噪（0.5）。
     星點層不經過 AI，去星在原本的影像上找星。沒有 AI 模型時跟標準一樣（保留那次降噪）。

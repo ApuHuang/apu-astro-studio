@@ -184,14 +184,14 @@ def test_project_roundtrip(tmp_path):
 
 
 def test_studio_page_opens_and_edits(app, window, tmp_path):
-    from apu_astro.settings import save_settings
-    save_settings(studio_preset="apu")           # 完整清單（阿噗流程）：一步一步選
     p = tmp_path / "m.xisf"
     _write_xisf(p, _star_field())
     window.step.set("process")
     page = window.page("process")
     page.open_paths([p])
     pump(app, 30, lambda: page.chain.source is not None and not page.loading)
+    page._confirm = lambda text: True
+    page._preset_action("choose:apu")            # 完整清單（阿噗流程）：一步一步選
     last = len(page.chain.steps) - 1
     pump(app, 60, lambda: page.chain.cached(last, "quick") is not None and page._job is None)
     assert page.image.has_image

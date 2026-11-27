@@ -1,8 +1,9 @@
 """預設集與步驟清單的分組（引擎這邊，不 import Qt）。
 
 - 預設集：「標準」（新的預設）、「阿噗流程」（進階）、使用者存的自訂預設集。
-  標準用 chain.default_steps，把步驟摺疊成 4 個階段、每個階段只露出關鍵滑桿（可以展開看細步驟）；
-  阿噗流程用 chain.apu_steps（AI 降噪在去星後、只做無星圖），列出全部步驟、去星後的分支分組
+  標準用 chain.standard_steps（0.3.0 起簡化：沒有反摺積、AI、降噪、銳化），把步驟摺疊成 4 個階段、每個階段只露出
+  關鍵滑桿（可以展開看細步驟）；阿噗流程用 chain.apu_steps（AI 降噪在去星後、只做無星圖），列出全部步驟、去星後的分支分組。
+  開新影像一律用標準（0.3.0 起不記住上次選的預設集：阿噗流程重，開檔後調什麼都慢），要用別的從選單選
 - 分支：去星之後到合成星點之前，每一步作用在無星圖、星點層或兩者（branch_of）；清單依分支分組顯示。
   不同分支的步驟互不影響，所以分組顯示不改變計算順序的意義
 - 階段：線性處理／去星與拉伸／調色與細節／合成（stage_of），依去星、拉伸、合成星點的位置分
@@ -67,7 +68,7 @@ def template(preset: str, color: bool, narrowband: str | None, custom: dict | No
             return steps_from_dicts(data.get("steps", []))
     if preset == APU:
         return ch.apu_steps(color, narrowband)
-    return ch.default_steps(color, narrowband)
+    return ch.standard_steps(color, narrowband)
 
 
 def steps_to_dicts(steps: list[ch.Step]) -> list[dict]:
