@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QFileDialog, QFormLayout, QGr
 
 from .. import icons
 from ..settings import load_settings, save_settings
-from .. import perflog
+from .. import errorlog, perflog
 from ..studio import backend, chain as ch, export, masks, ops, presets, tips
 from ..studio import tools as tools_mod
 from ..studio.tools import T, Cancelled, RegionOutside
@@ -86,6 +86,7 @@ class StudioPage(Page):
         self._gen = 0
         self._busy_since = 0.0
         self._changed_at = 0.0           # 最後一次改參數的時間（速度紀錄用）
+        self._live_step = False          # 最後一次改的是拖的參數（不是開關、加刪移動這種一次性的改動）：先看選到的那一步
         self._display_ms = 0.0
         self._last: dict[str, ch.Result] = {}
         self._hover_text = ""
@@ -392,7 +393,6 @@ class StudioPage(Page):
                     return
             self.preset = preset
             self.view_kind = self._preset_view(preset)
-            save_settings(studio_preset=preset)
             if src is not None:
                 self.reset_steps()
             else:
@@ -405,7 +405,6 @@ class StudioPage(Page):
             custom[name] = {"steps": presets.steps_to_dicts(self.chain.steps), "view": self.view_kind}
             save_settings(studio_presets=custom)
             self.preset = presets.CUSTOM + name
-            save_settings(studio_preset=self.preset)
             self._fill_steps()
             self.set_status(lambda: str(T(f"已存成預設集「{name}」", f"Saved preset “{name}”")))
         elif action.startswith("delete:"):
@@ -415,8 +414,6 @@ class StudioPage(Page):
             save_settings(studio_presets=custom)
             if self.preset == presets.CUSTOM + name:
                 self.preset = None
-            if load_settings().get("studio_preset") == presets.CUSTOM + name:
-                save_settings(studio_preset=presets.STANDARD)
             self._fill_steps()
 
     # ------------------------------------------------------------------ 專案
@@ -539,7 +536,7 @@ class StudioPage(Page):
     def _structure_changed(self) -> None:
         self._fill_steps()
         self._build_inspector()
-        self.schedule()
+        self.schedule(structural=True)
 
     def _separated_before(self, index: int) -> bool:
         sep = False
@@ -763,7 +760,7 @@ class StudioPage(Page):
     def _set_enabled(self, step: ch.Step, on: bool) -> None:
         step.enabled = bool(on)
         self._fill_steps()
-        self.schedule()
+        self.schedule(structural=True)
 
     def _expand_stage(self, stage: int) -> None:
         self.expanded.add(stage)
@@ -788,14 +785,14 @@ class StudioPage(Page):
     def _set_layer(self, step: ch.Step, layer: str) -> None:
         step.layer = layer
         self._fill_steps()
-        self.schedule()
+        self.schedule(structural=True)
 
     def _reset_step(self, step: ch.Step) -> None:
         step.params = tools_mod.get(step.kind).defaults()
         step.mask = masks.default_mask()
         self._build_inspector()
         self._fill_steps()
-        self.schedule()
+        self.schedule(structural=True)
 
     def _bind(self, step_params: dict, key: str, on_change=None) -> Var:
         var = Var(step_params.get(key))
@@ -1204,16 +1201,20 @@ class StudioPage(Page):
 
     # ------------------------------------------------------------------ 計算
 
-    def schedule(self) -> None:
+    def schedule(self, structural: bool = False) -> None:
         """參數改了：拖曳中用互動層節流更新（每 THROTTLE_MS 最多一次，算完才排下一次）；
-        停止操作 RELEASE_MS 後改算快速層，再來是完整解析度或預覽區。"""
+        停止操作 RELEASE_MS 後改算快速層，再來是完整解析度或預覽區。
+        structural：開關圖層、加刪移動步驟、換預設集、重設這類一次性的改動（不是拖）：畫面留在成品
+        （新的成品算好前保留上一張），不先看選到的那一步、也不用互動層算到那一步。"""
         if self.chain.source is None:
             return
         self._changed_at = time.time()
+        self._live_step = not structural
         self._full_timer.stop()
         self._region_timer.stop()
         self._quick_timer.start()
-        self._throttle_inter()
+        if not structural:
+            self._throttle_inter()
 
     def _live_res(self) -> str:
         """拖曳中用哪一層：互動層；圖小（快速層本來就快）的話直接用快速層。"""
@@ -1253,8 +1254,8 @@ class StudioPage(Page):
     def _showing_live_step(self) -> bool:
         """拖滑桿時先看這一步（每格只算到這一步，比算到成品快很多）；放手後成品算好了才換回成品。"""
         last = len(self.chain.steps) - 1
-        if self.selected < 0 or self.selected >= last or self.chain.source is None:
-            return False
+        if not self._live_step or self.selected < 0 or self.selected >= last or self.chain.source is None:
+            return False                       # 開關、加刪移動這類一次性的改動：畫面留在成品（schedule structural）
         if self._quick_timer.isActive():
             return True
         return self._result_for(last) is None and self._result_for(self.selected) is not None
@@ -1306,8 +1307,9 @@ class StudioPage(Page):
                         # 完整解析度算完：快速層改用它的統計與去星結果重算（之後的預覽、拖曳跟出圖一致）
                         self.chain.evaluate(index, "quick", steps, job.cancelled.is_set)
                     if res in ("quick", "full") and cheap and self.chain.inter_ok():
-                        # cheap 步驟：先把互動層的輸入與分析快取備好（幾十毫秒），下次拖曳第一格就不用等
-                        self.chain.evaluate(index, "inter", steps, job.cancelled.is_set)
+                        # cheap 步驟：先把互動層的輸入與分析快取備好（幾十毫秒），下次拖曳第一格就不用等。
+                        # 拖曳時只算到選到的那一步（_start_inter），預熱也只算到那裡（以前算到成品，後面的白算）
+                        self.chain.evaluate(sel, "inter", steps, job.cancelled.is_set)
                 except Exception:  # noqa: BLE001  （只是預熱，失敗不影響）
                     pass
             except Cancelled:
@@ -1345,7 +1347,7 @@ class StudioPage(Page):
             self.chain.source_changed()
             self.title_changed.emit()
             self.rail_changed.emit()
-            self.schedule()
+            self.schedule(structural=True)
         elif kind == "progress":
             if self._job is not None and ev[1] == self._job.gen:
                 self._set_busy(ev[4], float(ev[2]))
@@ -1415,6 +1417,7 @@ class StudioPage(Page):
                 self._job = None
                 self._set_busy(None)
             self.set_status(lambda: str(T("發生錯誤", "Something went wrong")), None)
+            errorlog.write(f"後製：\n{ev[2]}")       # 以前只跳對話框，關掉就查不到
             error(self, str(ev[2])[-2000:])
 
     def _log_perf(self, r: ch.Result, wall: float | None = None) -> None:

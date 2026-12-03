@@ -12,14 +12,16 @@ import threading
 import time
 from pathlib import Path
 
-from .settings import config_dir
+from .settings import settings_path
 
 MAX_BYTES = 2 * 2 ** 20
 _lock = threading.Lock()
 
 
 def path() -> Path:
-    return config_dir() / "perf.jsonl"
+    """設定檔旁邊（跟 error.log 一樣）：測試、打包的冒煙測試把設定指到暫存資料夾時，速度紀錄也跟著過去，
+    不會寫進使用者的（0.3.0 以前用 config_dir，測試的假資料混進使用者的 perf.jsonl）。"""
+    return settings_path().with_name("perf.jsonl")
 
 
 def record(entry: dict) -> None:

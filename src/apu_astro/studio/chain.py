@@ -622,6 +622,7 @@ class Chain:
                 raise Cancelled()
             step = steps[i]
             views = {}
+            t_step = time.perf_counter()
             reuse = self._split_reuse(step, base[i]) if res in ("quick", "inter") else None
             if reuse is not None:
                 # 去星：完整解析度算過同樣參數的，直接縮小沿用（快速層抓不到 1～2 px 的暗星）
@@ -629,9 +630,8 @@ class Chain:
             elif step.enabled and (lhit := self._layer_hit(res, step, plan[i], info["own"][i], state)) is not None:
                 state, views = lhit           # 只動一層、那一層的輸入和參數都沒變（另一個分支改了）：直接沿用
             elif res in ("quick", "inter") and (fast := self._split_fast(res, steps, i, state)) is not None:
-                t0 = time.perf_counter()      # 快速去星：上游改了、去星本身沒改，沿用上次的洞
-                state, views = fast
-                timings.append((i, step.kind, time.perf_counter() - t0))
+                state, views = fast           # 快速去星：上游改了、去星本身沒改，沿用上次的洞
+                timings.append((i, step.kind, time.perf_counter() - t_step))
             elif step.enabled:
                 tool = get(step.kind)
                 in_key = info["in_key"][i]

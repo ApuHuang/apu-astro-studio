@@ -25,7 +25,8 @@ from astro_light_selector.mover import read_move_log
 from astro_light_selector.organize import (DEFAULT_ORGANIZE_KEYS, ORGANIZE_KEYS, organize, pending_undo, plan_organize,
                                            undo_organize)
 from astro_light_selector.pipeline import (REJECT_DIR_NAME, REPORT_NAME, Cancelled, Selection, collect_files, decide,
-                                           frame_key, measure_files, move_files, restore_files, should_recurse)
+                                           frame_key, measure_files, move_files, reject_dir_for, restore_files,
+                                           should_recurse)
 from astro_light_selector.preview import Preview, closeup, make_preview, thumbnail
 from astro_light_selector.report import (match_frames, read_csv, read_overrides, report_subfolders,
                                          score_summary_lines, write_csv)
@@ -37,6 +38,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QFileDialog, QHBoxLayout, QHea
                                QPlainTextEdit, QStackedWidget, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout,
                                QWidget)
 
+from .. import errorlog
 from ..i18n import tr
 from ..theme import D, fonts
 from ..ui.var import Var
@@ -447,8 +449,10 @@ class PickPage(Page):
         g.add(label(ptr("gui.reject_folder"), D.secondary, 8.5))
         self.reject_label = g.add(label("", D.label, 8.5, wrap=True))
         self.change_btn = button(ptr("gui.btn.change"), on_click=self._browse_reject)
+        self.default_reject_btn = button(ptr("gui.btn.default_reject"), on_click=lambda: self._set_reject(None))
         self.restore_btn = button(ptr("gui.btn.restore"), on_click=self._restore)
-        g.add_row(self.change_btn, self.restore_btn)
+        g.add_row(self.change_btn, self.default_reject_btn)
+        g.add_row(self.restore_btn)
         return ins
 
     # ------------------------------------------------------------------ 外殼
@@ -485,8 +489,12 @@ class PickPage(Page):
     # ------------------------------------------------------------------ 狀態
 
     def _reject_dir(self) -> Path | None:
+        """自訂的淘汰片資料夾；沒自訂時，只開一層是 <資料夾>/rejected，包含子資料夾時是 None（各資料夾裡的 rejected）。
+        照 APU Pick 0.9（Studio 0.2 包含子資料夾時也給 <資料夾>/rejected：跟 Pick 對不上，搬檔還會 ValueError）。"""
         if self.reject_dir_override is not None:
             return self.reject_dir_override
+        if self.recursive.get():
+            return None
         return self.folder / REJECT_DIR_NAME if self.folder else None
 
     def refresh(self) -> None:
@@ -508,10 +516,14 @@ class PickPage(Page):
         self.send_btn.setText(tr("btn.send_stack.n", n=n_keep) if n_keep else tr("btn.send_stack"))
         self.load_btn.setEnabled(not busy and has_folder and (self.folder / REPORT_NAME).is_file())
         self.restore_btn.setEnabled(not busy and has_folder)
-        self.change_btn.setEnabled(not busy and has_folder and not self.recursive.get())
-        reject_dir = self._reject_dir()
-        self.reject_label.setText(ptr("gui.reject_each") if self.recursive.get()
-                                  else (short_path(str(reject_dir)) if reject_dir else "—"))
+        self.change_btn.setEnabled(not busy and has_folder)
+        self.default_reject_btn.setEnabled(not busy and has_folder and self.reject_dir_override is not None)
+        reject_dir, custom = self._reject_dir(), self.reject_dir_override
+        if self.recursive.get():        # 照 Pick 0.9：自訂的照子資料夾結構放進去；沒自訂是各資料夾裡的 rejected
+            self.reject_label.setText(f"{short_path(str(custom))}\n{ptr('gui.reject_mirror')}" if custom
+                                      else ptr("gui.reject_each"))
+        else:
+            self.reject_label.setText(short_path(str(reject_dir)) if reject_dir else "—")
         hint = ptr("gui.welcome.measuring") if busy else (ptr("gui.welcome.ready") if has_folder
                                                          else ptr("gui.welcome.hint"))
         self.hero.set_hint(hint + ("" if has_folder else "\n" + tr("drop.hint")))
@@ -575,7 +587,10 @@ class PickPage(Page):
             self._setting_folder = False
         self.watch.set(False)  # 換資料夾就停止監看
         self.folder = folder
-        self.reject_dir_override = None
+        # 自訂的淘汰片資料夾每個資料夾分開記住（照 Pick 0.9；存在 Pick 的設定，跟單獨的 APU Pick 共用）
+        saved = ((pick_settings.load_settings().get("reject_dirs") or {}).get(str(folder.resolve()))
+                 if folder.is_dir() else None)
+        self.reject_dir_override = Path(saved) if saved else None
         self.frames, self.selection = [], None
         self.overrides = read_overrides(folder / REPORT_NAME) if folder.is_dir() else {}
         self._previews.clear()
@@ -615,12 +630,24 @@ class PickPage(Page):
     def _browse_reject(self) -> None:
         path = QFileDialog.getExistingDirectory(self, ptr("gui.pick_reject"), str(self.folder or ""))
         if path:
-            self.reject_dir_override = Path(path)
-            self.refresh()
+            self._set_reject(Path(path))
+
+    def _set_reject(self, path: Path | None) -> None:
+        """自訂淘汰片資料夾（None＝改回預設）。照 APU Pick 0.9 每個資料夾分開記住（Pick 設定的 reject_dirs，
+        跟單獨的 APU Pick 共用），下次開同一個資料夾才找得到搬過去的片。"""
+        self.reject_dir_override = path
+        if self.folder is not None:
+            saved = dict(pick_settings.load_settings().get("reject_dirs") or {})
+            if path:
+                saved[str(self.folder.resolve())] = str(path)
+            else:
+                saved.pop(str(self.folder.resolve()), None)
+            pick_settings.save_settings(reject_dirs=saved)
+        self.refresh()
 
     def _load_report(self) -> None:
         folder, reject_dir = self.folder, self._reject_dir()
-        if folder is None or reject_dir is None:
+        if folder is None:
             return
         try:
             frames = read_csv(folder / REPORT_NAME, folder)
@@ -654,7 +681,7 @@ class PickPage(Page):
 
     def _start_measure(self) -> None:
         folder, reject_dir = self.folder, self._reject_dir()
-        if folder is None or reject_dir is None or not folder.is_dir():
+        if folder is None or not folder.is_dir():
             warn(self, ptr("gui.warn.pick_folder"))
             return
         files, home_of = collect_files(folder, reject_dir, bool(self.recursive.get()))
@@ -669,7 +696,7 @@ class PickPage(Page):
     def _measure_new(self) -> None:
         """只量還沒有結果的檔案（新拍的、上次按停止沒量完的），量完加進現有的結果、整批重算門檻（Pick 0.9）。"""
         folder, reject_dir = self.folder, self._reject_dir()
-        if folder is None or reject_dir is None or not folder.is_dir() or self.is_busy():
+        if folder is None or not folder.is_dir() or self.is_busy():
             return
         files, home_of = collect_files(folder, reject_dir, bool(self.recursive.get()))
         known = {frame_key(f.file, folder) for f in self.frames}
@@ -724,7 +751,7 @@ class PickPage(Page):
     def _watch_tick(self) -> None:
         """檢查一次資料夾。新檔案的大小要連續兩次一樣（相機軟體寫完了）才量測。"""
         folder, reject_dir = self.folder, self._reject_dir()
-        if not self.watch.get() or self.is_busy() or folder is None or reject_dir is None or not folder.is_dir():
+        if not self.watch.get() or self.is_busy() or folder is None or not folder.is_dir():
             return
         files, home_of = collect_files(folder, reject_dir, bool(self.recursive.get()))
         known = {frame_key(f.file, folder) for f in self.frames}
@@ -812,6 +839,7 @@ class PickPage(Page):
             else:
                 self.set_status(lambda: ptr("gui.status.cancelled"))
         elif kind == "error":
+            errorlog.write(f"挑片量測：\n{event[1]}")
             self.set_status(lambda: ptr("gui.status.failed"))
             error(self, ptr("gui.err.measure", error=event[1][-1500:]))
         self.refresh()
@@ -1007,8 +1035,7 @@ class PickPage(Page):
         home = self.folder / key
         if home.exists():
             return home
-        reject_dir = home.parent / REJECT_DIR_NAME if self.recursive.get() else self._reject_dir()
-        moved = read_move_log(reject_dir) if reject_dir else {}
+        moved = read_move_log(reject_dir_for(home.parent, self.folder, self._reject_dir(), bool(self.recursive.get())))
         target = moved.get(home.resolve())
         return target if target is not None and target.exists() else None
 
@@ -1274,10 +1301,10 @@ class PickPage(Page):
 
     def _move(self) -> None:
         sel, reject_dir, folder = self.selection, self._reject_dir(), self.folder
-        if sel is None or reject_dir is None or folder is None:
+        if sel is None or folder is None:
             return
         recursive = bool(self.recursive.get())
-        out, back = move_files(sel.decisions, reject_dir, recursive, dry_run=True)
+        out, back = move_files(sel.decisions, reject_dir, recursive, dry_run=True, folder=folder)
         if not out and not back:
             info(self, ptr("gui.move.nothing"))
             return
@@ -1285,10 +1312,13 @@ class PickPage(Page):
         if out and recursive:
             counts: dict[str, int] = {}
             for target in out:
-                sub = frame_key(target.parent.parent, folder)
+                # 自訂資料夾：照子資料夾結構放，相對於它；預設：各資料夾裡的 rejected，往上一層（照 Pick 0.9）
+                sub = frame_key(target.parent, reject_dir) if reject_dir else frame_key(target.parent.parent, folder)
                 counts[sub] = counts.get(sub, 0) + 1
             shown = sorted(counts.items())[:12]
-            lines.append("\n".join([ptr("gui.move.out_each", n=len(out))]
+            head = (ptr("gui.move.out_mirror", n=len(out), dir=reject_dir) if reject_dir
+                    else ptr("gui.move.out_each", n=len(out)))
+            lines.append("\n".join([head]
                                    + [ptr("gui.move.dir_line", dir=s if s != "." else ptr("group.top_folder"), n=n)
                                       for s, n in shown]
                                    + ([ptr("gui.move.more_dirs", n=len(counts) - len(shown))]
@@ -1300,7 +1330,7 @@ class PickPage(Page):
         if not ask_yes_no(self, "\n\n".join(lines) + "\n\n" + ptr("gui.move.confirm")):
             return
         try:
-            out, back = move_files(sel.decisions, reject_dir, recursive)
+            out, back = move_files(sel.decisions, reject_dir, recursive, folder=folder)
             write_csv(sel.decisions, folder / REPORT_NAME, root=folder)
         except Exception as exc:  # noqa: BLE001
             error(self, ptr("gui.move.error", error=exc))
@@ -1313,22 +1343,22 @@ class PickPage(Page):
                 parts.append(ptr("gui.move.done_out", n=n_out))
             if n_back:
                 parts.append(ptr("gui.move.done_back", n=n_back))
-            where = ptr("gui.move.where_each") if recursive else ptr("gui.move.where", dir=reject_dir)
+            where = ptr("gui.move.where_each") if reject_dir is None else ptr("gui.move.where", dir=reject_dir)
             return ptr("gui.move.sep").join(parts) + where
 
         self.set_status(text)
 
     def _restore(self) -> None:
         reject_dir, folder = self._reject_dir(), self.folder
-        if reject_dir is None or folder is None:
+        if folder is None:
             return
         recursive = bool(self.recursive.get())
         n = len(restore_files(folder, reject_dir, recursive, dry_run=True))
         if n == 0:
             info(self, ptr("gui.restore.nothing"))
             return
-        question = ptr("gui.restore.confirm_each", n=n) if recursive else ptr("gui.restore.confirm", dir=reject_dir,
-                                                                                n=n)
+        question = (ptr("gui.restore.confirm_each", n=n) if reject_dir is None
+                    else ptr("gui.restore.confirm", dir=reject_dir, n=n))
         if not ask_yes_no(self, question):
             return
         try:

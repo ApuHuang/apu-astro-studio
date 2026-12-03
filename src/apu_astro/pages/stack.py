@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QFileDialo
                                QLineEdit, QMenu, QPlainTextEdit, QPushButton, QSplitter, QStackedLayout,
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
+from .. import errorlog
 from ..i18n import tr
 from ..theme import D, fonts
 from ..ui.imageview import ImageView
@@ -1049,6 +1050,7 @@ class StackPage(Page):
             self.refresh()
         elif kind == "error":
             self.worker = None
+            errorlog.write(f"疊圖：{event[1]}\n{event[2]}")
             self._append_log(event[2])
             message = event[1]
             self.set_status(lambda: ptr("gui.status.error", message=message), None)

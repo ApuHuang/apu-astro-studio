@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -264,6 +265,52 @@ def test_view_shows_final_result_unless_inspecting(app, window, tmp_path):
     assert page._view_index() == last
     if page._job:
         page._job.cancelled.set()
+
+
+def test_one_shot_changes_keep_final_view(app, window, tmp_path):
+    """開關圖層、右邊的啟用開關、重設這類一次性的改動：畫面留在成品（0.3.0 試用版選到前面的步驟時，
+    會先跳去顯示那一步，成品算好才換回來）。拖滑桿還是先看那一步。"""
+    page = _open(app, window, tmp_path, presets.APU)
+    steps = page.chain.steps
+    last = len(steps) - 1
+    grad = next(i for i, s in enumerate(steps) if s.kind == "gradient")
+    grade = next(i for i, s in enumerate(steps) if s.kind == "color_grade")
+    page.select(grad)                                            # 選前面的步驟
+    pump(app, 0.3)
+    seen = set()
+
+    def settle():
+        end = time.time() + 60
+        while time.time() < end:
+            pump(app, 0.02)
+            seen.add(page._view_index())
+            if page._job is None and not page._quick_timer.isActive() and page.chain.cached(last, "quick"):
+                return
+
+    page.steps_panel._toggle(grade, False)                       # 關掉後面那一層的眼睛
+    settle()
+    page._set_enabled(steps[grade], True)                        # 右邊的啟用開關
+    settle()
+    page._reset_step(steps[grade])
+    settle()
+    assert seen == {last}, seen
+    steps[grad].params["smooth"] = 0.7                           # 拖滑桿：先看這一步
+    page.schedule()
+    assert page._view_index() == grad
+    pump(app, 60, lambda: page._job is None and not page._quick_timer.isActive()
+         and page.chain.cached(last, "quick") is not None)
+    assert page._view_index() == last
+
+
+def test_studio_error_goes_to_error_log(app, window, tmp_path, monkeypatch):
+    """後製算錯：跳對話框之外也記到 error.log（以前關掉對話框就查不到）。"""
+    from apu_astro import errorlog
+    from apu_astro.pages import studio as studio_mod
+    page = _open(app, window, tmp_path, presets.STANDARD)
+    shown = []
+    monkeypatch.setattr(studio_mod, "error", lambda _p, text: shown.append(text))
+    page._handle(("error", -1, "Traceback (most recent call last):\nValueError: 測試用的後製錯誤"))
+    assert shown and "測試用的後製錯誤" in errorlog.log_path().read_text(encoding="utf-8")
 
 
 def test_dualband_goes_before_star_removal_and_works_after_it(app, window, tmp_path):

@@ -28,13 +28,23 @@ def use_bundled_cuda_headers() -> None:
 
 def smoke_test(folder: str, out: str, expect_gpu: bool) -> int:
     import os
+    import shutil
+    import tempfile
     import traceback
     from pathlib import Path
 
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    # 設定一律寫到暫存資料夾（跟 tests/conftest.py 一樣）：打包時的冒煙測試不能動到這台電腦使用者的設定
+    # （0.3.0 以前會把 settings.json 的頁面、後製資料夾改掉）
+    settings_dir = Path(tempfile.mkdtemp(prefix="apu_astro_smoke_"))
+    os.environ["APU_ASTRO_SETTINGS"] = str(settings_dir / "astro.json")
+    os.environ["APU_PHOTONS_SETTINGS"] = str(settings_dir / "photons.json")
+    os.environ["APU_PROCESSING_SETTINGS"] = str(settings_dir / "processing.json")
     result = Path(out)
     lines = []
     try:
+        from astro_light_selector import settings as pick_settings
+        pick_settings.config_dir = lambda: settings_dir / "pick"      # APU Pick 的設定沒有環境變數可以改
         import rawpy
         from PySide6.QtWidgets import QApplication
 
@@ -109,6 +119,8 @@ def smoke_test(folder: str, out: str, expect_gpu: bool) -> int:
     except Exception:  # noqa: BLE001
         result.write_text("; ".join(lines) + "\n" + traceback.format_exc(), encoding="utf-8")
         return 1
+    finally:
+        shutil.rmtree(settings_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

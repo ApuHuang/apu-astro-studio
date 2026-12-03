@@ -226,6 +226,15 @@ def test_studio_page_opens_and_edits(app, window, tmp_path):
     assert page.wait_idle(0)
 
 
+def test_perf_log_sits_next_to_settings(tmp_path, monkeypatch):
+    """速度紀錄跟著設定檔走：測試、打包的冒煙測試把設定指到暫存資料夾時，不會寫進使用者的 perf.jsonl。"""
+    from apu_astro import perflog
+    monkeypatch.setenv("APU_ASTRO_SETTINGS", str(tmp_path / "settings.json"))
+    perflog.record({"res": "quick"})
+    assert perflog.path() == tmp_path / "perf.jsonl"
+    assert (tmp_path / "perf.jsonl").read_text(encoding="utf-8").count("\n") == 1
+
+
 def test_region_matches_full_resolution_crop():
     """預覽區（只算一塊）跟整張算的同一塊一樣；裁切、旋轉、翻轉之後位置也對得上。"""
     src = ch.Source([Path("synthetic.fits")], image=_star_field(color=True))

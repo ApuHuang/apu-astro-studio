@@ -8,7 +8,10 @@ from pathlib import Path
 import pytest
 from conftest import pump
 
-SAMPLES = Path(__file__).resolve().parents[2] / "astro-light-selector" / "samples"
+# APU Pick 的範例資料：放在 Studio 旁邊的 astro-light-selector（CI 也這樣 checkout）；worktree 裡多兩層，往上找
+SAMPLES = next((p / "astro-light-selector" / "samples" for p in Path(__file__).resolve().parents
+                if (p / "astro-light-selector" / "samples").is_dir()),
+               Path(__file__).resolve().parents[2] / "astro-light-selector" / "samples")
 
 
 @pytest.fixture
@@ -190,6 +193,57 @@ def test_organize_and_undo(app, window, samples, monkeypatch):
     page._undo_organize()
     assert sorted(p.name for p in samples.glob("*.fits")) == before
     assert all(Path(f.file).parent == samples for f in page.frames)
+
+
+def test_move_and_restore_rejects_in_subfolders(app, window, samples, tmp_path, monkeypatch):
+    """包含子資料夾時搬淘汰片（照 APU Pick 0.9）：預設搬到各資料夾裡的 rejected；自訂資料夾照子資料夾結構放、
+    每個資料夾記住；還原搬回原位。Studio 0.2 這裡會 ValueError（move_files 沒給 folder）。"""
+    from astro_light_selector import settings as pick_settings
+    from astro_light_selector.i18n import tr as ptr
+    from astro_light_selector.pipeline import frame_key
+
+    from apu_astro.pages import pick as pick_mod
+    page = window.page("pick")
+    page.open_folder(samples)
+    pump(app, 0.3)
+    monkeypatch.setattr(pick_mod, "ask_yes_no", lambda *a, **k: True)
+    said = []
+    monkeypatch.setattr(pick_mod, "info", lambda _p, text: said.append(text))
+    monkeypatch.setattr(pick_mod, "error", lambda _p, text: said.append(text))
+    for k, var in page.organize_by.items():
+        var.set(k == "exposure")
+    page._organize()                                             # 影像搬進子資料夾，切到包含子資料夾
+    assert page.recursive.get() and page._reject_dir() is None
+    assert page.reject_label.text() == ptr("gui.reject_each") and page.change_btn.isEnabled()
+    rejected = [Path(d.metrics.file) for d in page.selection.decisions if not d.keep]
+    assert rejected and all(p.parent != samples for p in rejected)
+    key = frame_key(rejected[0], samples)
+
+    page._move()                                                 # 預設：各資料夾裡的 rejected
+    assert not said, said
+    assert all(not p.exists() and (p.parent / "rejected" / p.name).is_file() for p in rejected)
+    assert page._current_path(key).resolve() == (rejected[0].parent / "rejected" / rejected[0].name).resolve()
+    page._restore()
+    assert not said, said
+    assert all(p.is_file() for p in rejected)
+
+    custom = tmp_path / "rejects"                                # 自訂：照子資料夾結構放
+    page._set_reject(custom)
+    assert page.default_reject_btn.isEnabled() and ptr("gui.reject_mirror") in page.reject_label.text()
+    page._move()
+    assert not said, said
+    assert all(not p.exists() and (custom / p.relative_to(samples)).is_file() for p in rejected)
+    page.open_folder(samples)                                    # 重開同一個資料夾：還記得自訂的資料夾、找得到搬走的片
+    pump(app, 0.3)
+    assert page.recursive.get() and page.reject_dir_override == custom
+    assert page._current_path(key).resolve() == (custom / key).resolve()
+    assert len(page.frames) == 11
+    page._restore()
+    assert not said, said
+    assert all(p.is_file() for p in rejected)
+    page._set_reject(None)
+    assert page._reject_dir() is None and not page.default_reject_btn.isEnabled()
+    assert str(samples.resolve()) not in (pick_settings.load_settings().get("reject_dirs") or {})
 
 
 def test_send_kept_frames_to_stack(app, window, samples):
