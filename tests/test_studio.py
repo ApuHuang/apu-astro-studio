@@ -647,23 +647,29 @@ def test_harmonic_fill_holes_only_matches_whole_image():
 
 
 def test_row_parallel_tools_match_whole_image():
-    # 調色、拉伸、合成星點分條平行算（ops.map_rows），跟整張一次算逐位元相同
+    # 調色、拉伸、合成星點分條平行算（ops.map_rows），跟整張一次算只能差浮點捨入。
+    # Windows（OpenBLAS）逐位元相同；macOS（CI 的 Apple 晶片、Intel 都是）不是：numpy 在 macOS 用 Accelerate，
+    # 矩陣乘法（OKLab 轉換的 tensordot）的捨入跟矩陣大小有關（2026-12-04 0.3.1 的 CI）。
+    # 容許 1e-5（16-bit 的一階是 1.5e-5）：分條時統計量算錯、列對錯這種錯會差好幾個數量級。
     img = np.clip(_star_field(h=203, w=150) * 3, 0, 1).astype(np.float32)
-    whole = {}
+    out = {}
     old_chunk = ops.ROW_CHUNK
     for rows in (10_000, 16):
         ops.ROW_CHUNK = rows
         try:
             g = get("color_grade")
             p = dict(g.defaults(), vibrance=0.3, palette="sho_gold", sel_on=True, mid_a=0.3, mid_h=40, scnr=0.4)
-            r1 = g.apply(img, p, Ctx(scale=1.0, layer="starless"), False)
             s = get("stretch")
-            r2 = s.apply(img * 0.1, dict(s.defaults(), method="arcsinh"), Ctx(scale=1.0, layer="stars"), True)
-            whole.setdefault("grade", r1)
-            whole.setdefault("stretch", r2)
-            assert np.array_equal(whole["grade"], r1) and np.array_equal(whole["stretch"], r2)
+            out[rows] = {
+                "grade": g.apply(img, p, Ctx(scale=1.0, layer="starless"), False),
+                "stretch": s.apply(img * 0.1, dict(s.defaults(), method="arcsinh"), Ctx(scale=1.0, layer="stars"), True),
+            }
         finally:
             ops.ROW_CHUNK = old_chunk
+    for k in ("grade", "stretch"):
+        assert out[16][k].shape == out[10_000][k].shape
+        diff = float(np.abs(out[16][k] - out[10_000][k]).max())
+        assert diff <= 1e-5, f"{k}：分條跟整張差 {diff:.3g}"
 
 
 def test_deconvolution_does_not_dig_dark_rings():
