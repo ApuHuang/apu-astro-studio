@@ -5,13 +5,14 @@
 → Windows：dist/APUAstro/APUAstro.exe 與 dist/APUAstro-<版本>-win64.zip
 → macOS：dist/APUAstro.app 與 dist/APUAstro-<版本>-macos-<arm64|x86_64>.zip
 
-- 三個原本的專案用 editable 安裝的本機 repo（見 README）；打包前檢查版本：Photons 要 0.3 以上
-  （疊圖頁用 0.3 的內插限幅、畸變修正、快取管理），版本不對就停下來，免得打包到另一個分支的程式。
+- 三個原本的專案用 editable 安裝的本機 repo，或用 tools/deps.py pin 照標籤安裝（見 README）；打包前對照
+  packaging/constraints.txt 的版本，不對就停下來，免得打包到另一個分支的程式。
 - GPU（只有 Windows）：跟 APU Photons 一樣包進 CuPy 與 CUDA runtime／NVRTC，有 NVIDIA 顯示卡就用、沒有就用 CPU；
   用不到的 cuBLAS、cuFFT… 打包後刪掉（省 1.8 GB），由冒煙測試確認 GPU 疊圖仍正常。
   macOS 沒有 CUDA：疊圖用 CPU，AI 降噪用 onnxruntime 的 CPU（不包 CuPy）。
 - 不包 tkinter、matplotlib（整合版的介面是 Qt，執行時不會載入它們）。
 - 打包完用合成星場實際跑一次打包好的程式（視窗、挑片多行程量測、CPU／GPU 疊圖、後製），都正常才算成功。
+  合成星場用 APU Photons 測試裡的產生器：打包前就先載入，找不到就停下來（不要打包十分鐘才失敗）。
 - 舊的 dist/APUAstro 正在執行（開著 APUAstro.exe）時先停下來：PyInstaller 會先刪舊資料夾，刪到一半遇到鎖住的檔案才失敗，
   開著的程式就少了檔案（2026-10-17 發生過）。要保留開著的版本就用 --dist 打包到別的資料夾。
 - 打包成功後刪掉 build/（PyInstaller 的中間檔）：裡面也有一個 APUAstro.exe，但沒有 _internal，
@@ -170,18 +171,59 @@ def prune_cuda(bundle: Path) -> None:
     print(f"移除用不到的 CUDA 函式庫 {removed / 2**20:.0f} MB")
 
 
-def make_lights(folder: Path) -> Path:
-    """合成星場：用 APU Photons 測試裡的產生器（已知位移、熱像素），10 張彩色 CFA。"""
-    photons = Path(__import__("apu_photons").__file__).resolve().parents[2]
-    sys.path.insert(0, str(photons))
+def photons_tests(dest: Path) -> Path:
+    """APU Photons 測試產生器所在的資料夾（裡面有 tests/，要放進 sys.path）。
+
+    editable 安裝（README、macOS 打包）：套件就在 repo 的 src 底下，直接用 repo 的 tests/。
+    照標籤安裝（tools/deps.py pin）：套件在 site-packages，沒有 tests/。從 pip 記的來源（direct_url.json）或
+    預設位置（主 repo 旁邊的 ApuPhotonsUtility）找到 repo，用 git archive 把安裝的那個 commit 的 tests/ 解到 dest
+    （repo 的工作目錄可能切在別的分支，不能直接用）。那個 commit 取不到就用 constraints.txt 的標籤：標籤重打過時
+    舊 commit 只剩 reflog，git gc 之後就沒了（Photons v0.5.0 發生過，兩者只差 SPEC.md）。
+    """
+    import io
+    import json
+    import tarfile
+    from importlib import metadata
+    from urllib.parse import urlparse
+    from urllib.request import url2pathname
+
+    repo = Path(__import__("apu_photons").__file__).resolve().parents[2]
+    if (repo / "tests" / "test_pipeline.py").is_file():
+        return repo
+    source = json.loads(metadata.distribution("apu-photons").read_text("direct_url.json") or "{}")
+    tag = "v" + pinned_components()["apu-photons"]
+    revs = list(dict.fromkeys(r for r in (source.get("vcs_info", {}).get("commit_id"), tag) if r))
+    repos = []
+    if source.get("url", "").startswith("file:"):
+        repos.append(Path(url2pathname(urlparse(source["url"]).path)))
+    common = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                            capture_output=True, text=True).stdout.strip()
+    if common:  # 在 worktree 裡打包時 ROOT.parent 不是放三個 repo 的那層，從主 repo 的 .git 往上找
+        repos.append(Path(common).parent.parent / "ApuPhotonsUtility")
+    for repo in repos:
+        for rev in revs:
+            tar = subprocess.run(["git", "-C", str(repo), "archive", rev, "tests"], capture_output=True)
+            if tar.returncode == 0:
+                with tarfile.open(fileobj=io.BytesIO(tar.stdout)) as t:
+                    t.extractall(dest, filter="data")
+                print(f"冒煙測試用 APU Photons 的測試產生器：{repo} {rev[:12]}")
+                return dest
+    raise SystemExit("找不到 APU Photons 的測試產生器（冒煙測試的合成星場要用）：試過 "
+                     + "、".join(str(r) for r in repos) + " 的 " + "、".join(r[:12] for r in revs)
+                     + "。請用 editable 安裝 Photons，"
+                     "或確認 Photons 的 repo 在主 repo 旁邊（tools/deps.py pin 裝的就是從那裡）")
+
+
+def smoke_lights(tmp: Path):
+    """合成星場的產生器：APU Photons 測試裡的（已知位移、熱像素），產生 10 張彩色 CFA。"""
+    sys.path.insert(0, str(photons_tests(tmp / "photons")))
     from tests.test_drizzle import _dithered
     from tests.test_pipeline import _make
 
-    light, _inputs = _make(folder, bayer="RGGB", with_cal=False, shifts=_dithered(10))
-    return light
+    return lambda folder: _make(folder, bayer="RGGB", with_cal=False, shifts=_dithered(10))[0]
 
 
-def smoke_test(exe: Path) -> None:
+def smoke_test(exe: Path, make_lights) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         light = make_lights(Path(tmp))
         out = Path(tmp) / "smoke.txt"
@@ -217,8 +259,10 @@ def main() -> int:
     DIST = ap.parse_args().dist.resolve()
     check_versions()
     ensure_not_running(DIST / (f"{NAME}.app" if MAC else NAME))
-    exe = build()
-    smoke_test(exe)
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        make_lights = smoke_lights(Path(tmp))  # 打包前先載入：找不到就不要打包
+        exe = build()
+        smoke_test(exe, make_lights)
     archive()
     shutil.rmtree(BUILD, ignore_errors=True)
     print(f"已刪除中間檔 {BUILD}（要執行的是 {exe}）")

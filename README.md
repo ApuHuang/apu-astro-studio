@@ -103,6 +103,8 @@ python -m venv .venv
 需要 APU Pick、APU Photons、APU Processing 三個 repo 放在同一層，用 editable 安裝，各自切到
 `packaging/constraints.txt` 寫的版本（`apu-pick==…` 那三行；打包前會檢查，版本不一樣就停下來）。
 換過分支或版本後要重新 `pip install -e`，pip 記的版號才會更新。
+也可以用 `.venv\Scripts\python tools\deps.py pin` 照 `constraints.txt` 從三個 repo 的標籤安裝（不跟著工作目錄的分支變）；
+打包的冒煙測試會從 Photons repo 取出安裝那個版本的測試產生器。
 matplotlib 只是打包時要有（astropy 的打包規則會載入它的繪圖模組），不會包進程式。
 
 推到 master 和每個 PR 都會在 GitHub 上跑測試（Windows、macOS）。打包與測試用的套件版本鎖在
