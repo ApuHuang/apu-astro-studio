@@ -6,6 +6,10 @@
 from __future__ import annotations
 
 import math
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor, wait
+from typing import Callable
 
 import numpy as np
 
@@ -48,6 +52,45 @@ def smoothstep(e0: float, e1: float, x: np.ndarray) -> np.ndarray:
 
 def blur(img: np.ndarray, sigma: float) -> np.ndarray:
     return backend.gaussian(img, sigma)
+
+
+# ---------------------------------------------------------------------- 逐像素運算分條平行
+
+ROW_CHUNK = 16            # 一條幾列：完整解析度一條約 1 MB，留在 CPU 快取裡（256 列一條 6 執行緒只快 2.2 倍，16 列快 4.8 倍）
+_pool: ThreadPoolExecutor | None = None
+_pool_lock = threading.Lock()
+
+
+def _executor() -> ThreadPoolExecutor:
+    global _pool
+    with _pool_lock:
+        if _pool is None:
+            _pool = ThreadPoolExecutor(max(1, min(8, os.cpu_count() or 1)), thread_name_prefix="studio-rows")
+        return _pool
+
+
+def map_rows(fn: Callable[[slice], None], height: int, rows: int = ROW_CHUNK,
+             check: Callable[[], None] = lambda: None) -> None:
+    """把 [0, height) 切成每 rows 列一條，平行呼叫 fn(slice)（numpy 運算時會放開 GIL）。
+    只給逐像素的運算用（沒有模糊之類的鄰域運算），結果跟整張一次算逐位元相同；fn 自己把結果寫進預先配置的陣列。
+    check：每條開始前呼叫（取消）；有一條丟例外就取消還沒開始的、等跑到一半的結束，再丟出來。
+    fn 裡不要再呼叫 map_rows（共用同一個執行緒池，會互等）。"""
+    def job(sl: slice) -> None:
+        check()
+        fn(sl)
+
+    if height <= rows:
+        job(slice(0, height))
+        return
+    futs = [_executor().submit(job, slice(y, min(height, y + rows))) for y in range(0, height, rows)]
+    try:
+        for f in futs:
+            f.result()
+    except BaseException:
+        for f in futs:
+            f.cancel()
+        wait(futs)
+        raise
 
 
 # ---------------------------------------------------------------------- 顯示用的自動拉伸（線性影像看得到東西）

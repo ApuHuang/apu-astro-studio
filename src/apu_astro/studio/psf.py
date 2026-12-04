@@ -22,19 +22,38 @@ from scipy import ndimage
 
 def saturation_mask(planes: np.ndarray, level: float = 0.88, tops: list[float] | None = None) -> np.ndarray:
     """飽和的平頂星核（任一色版）：值 ≥ level × 該色版上限，而且 3×3 最小值也 ≥ (level − 0.03) × 上限。
-    往外擴 1 px（平頂邊緣那圈也是被截過的）。tops：各色版的上限（預覽區只有一塊時用整張的）。"""
+    往外擴 1 px（平頂邊緣那圈也是被截過的）。tops：各色版的上限（預覽區只有一塊時用整張的）。
+
+    只在候選像素（通常幾百個）上取 3×3 最小值、做膨脹，結果跟整張 minimum_filter＋binary_dilation 相同
+    （NGC1499 完整解析度 1.15 → 0.16 秒）：minimum_filter 的 reflect 邊界在 3×3 時，超出去的鄰居就是邊上那格，
+    等於把座標夾在邊上；binary_dilation 預設是十字、1 px、邊界外當 0。"""
     p = planes if planes.ndim == 3 else planes[None]
-    out = np.zeros(p.shape[1:], bool)
+    h, w = p.shape[1:]
+    out = np.zeros((h, w), bool)
     for i, c in enumerate(p):
         top = float(c.max()) if tops is None else float(tops[i])
         if top <= 0:
             continue
-        cand = c >= level * top
-        if not cand.any():
+        ys, xs = np.nonzero(c >= level * top)
+        if not ys.size:
             continue
-        flat = ndimage.minimum_filter(c, size=3) >= (level - 0.03) * top
-        out |= cand & flat
-    return ndimage.binary_dilation(out, iterations=1) if out.any() else out
+        m = c[ys, xs]
+        for dy in (-1, 0, 1):
+            yy = np.clip(ys + dy, 0, h - 1)
+            for dx in (-1, 0, 1):
+                if dy or dx:
+                    m = np.fmin(m, c[yy, np.clip(xs + dx, 0, w - 1)])
+        ok = m >= (level - 0.03) * top
+        out[ys[ok], xs[ok]] = True
+    if not out.any():
+        return out
+    ys, xs = np.nonzero(out)
+    res = out.copy()
+    res[np.clip(ys - 1, 0, h - 1), xs] = True
+    res[np.clip(ys + 1, 0, h - 1), xs] = True
+    res[ys, np.clip(xs - 1, 0, w - 1)] = True
+    res[ys, np.clip(xs + 1, 0, w - 1)] = True
+    return res
 
 
 # ---------------------------------------------------------------------- 量測

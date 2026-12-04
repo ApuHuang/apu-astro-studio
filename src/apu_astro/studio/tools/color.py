@@ -112,10 +112,13 @@ class ColorCalibration(Tool):
             if near is None:
                 near = ctx.cache[("sat", lay)] = psf.saturation_mask(img, tops=tops)
             out = _apply_gains(out, gains, noise.sky, tops, ctx.scale, near)
+        balanced = out
         if params.get("neutralize", True):
             def neutral_sky() -> np.ndarray:
                 if gains is None:
                     w = whole
+                elif whole is img:
+                    w = balanced    # 不是預覽區：整張就是這張，上面套好的就是（上限、解析度、飽和區都一樣）
                 else:
                     # 遮罩跟解析度有關：放這個解析度自己的快取，不放回灌的統計
                     wnear = ctx.cache.get(("sat_whole", lay))
@@ -130,8 +133,12 @@ class ColorCalibration(Tool):
             else:
                 sky = ctx.stat(("neutral_sky", lay, gains), neutral_sky)
                 ctx.put(("neutral_sky_last", lay), sky)
-            out = out - (sky - sky.mean())[:, None, None]
-        return out.astype(np.float32)
+            shift = (sky - sky.mean())[:, None, None]
+            if out is img:
+                out = out - shift
+            else:
+                out -= shift    # 套倍率產生的新陣列：就地減（不是輸入本身，不會改到上一步的結果）
+        return out.astype(np.float32, copy=out is img)
 
     def run(self, state, params, layer, mask, ctx):
         out = super().run(state, params, layer, mask, ctx)
@@ -166,14 +173,63 @@ def _apply_gains(image: np.ndarray, gains, sky, tops: list[float], scale: float 
     飽和區本身沒有顏色資訊（被截掉了）：亮度取三色最大值，顏色——
     - 大的（星系核心）：外圍一圈的顏色（改成白色的話，M31 整個飽和的核心變成一顆藍白色的蛋）
     - 小的（星點）：中性白。光暈的顏色不等於星的顏色（紅光的星點比較大，光暈偏紅）；用外圈的顏色的話，
-      紅色星雲裡的亮星核心變成一塊粉紅色的圓盤"""
+      紅色星雲裡的亮星核心變成一塊粉紅色的圓盤
+
+    飽和星通常只有幾顆：只在它們附近的小框裡算（_saturated_boxes），結果跟整張算相同
+    （NGC1499 完整解析度 0.78 → 0.21 秒）；框太多（合成的幾千顆飽和星）時整張算比較快。"""
     sky = np.asarray(sky, np.float32)[:, None, None]
     g = np.asarray(gains, np.float32)[:, None, None]
-    out = ((image - sky) * g + sky).astype(np.float32)
+    out = image - sky
+    out *= g
+    out += sky
+    out = out.astype(np.float32, copy=False)
     if near is None:
         near = psf.saturation_mask(image, tops=tops)
     if not near.any() or near.mean() > 0.05:
         return out
+    boxes = _saturated_boxes(near)
+    if boxes is None:
+        return _saturated_blend(out, sky, near, scale)
+    for (y0, y1, x0, x1), own in boxes:
+        sub, touched = _saturated_blend(out[:, y0:y1, x0:x1], sky, near[y0:y1, x0:x1] & own, scale, touched=True)
+        view = out[:, y0:y1, x0:x1]
+        view[:, touched] = sub[:, touched]
+    return out
+
+
+SAT_BLOCK = 16            # 分群用的方塊（px）
+SAT_MAX_BOXES = 300       # 群數超過這個、或框加起來超過整張的 SAT_MAX_AREA，就整張算
+SAT_MAX_AREA = 0.25       # （合成的 3000 顆飽和星：281 個框加起來 1.3 張，分框算 1.03 秒、整張 0.68 秒）
+
+
+def _saturated_boxes(near: np.ndarray):
+    """把飽和像素依 16 px 方塊分群（有飽和像素的方塊往外擴一格、八方向相連算同一群），回傳每群的
+    ((y0, y1, x0, x1), 這群自己的方塊遮罩)；群數太多或框太大回傳 None。
+    不同群的飽和像素至少相隔 49 px，而 _saturated_blend 影響的範圍只有 2 px 膨脹＋6 px 高斯（大的再加 4 px 外圈），
+    框邊也離飽和像素至少 14 px（高斯的 reflect 邊界碰不到），所以每群在自己的框裡算跟整張算逐位元相同。"""
+    h, w = near.shape
+    b = SAT_BLOCK
+    bh, bw = -(-h // b), -(-w // b)
+    pad = np.zeros((bh * b, bw * b), bool)
+    pad[:h, :w] = near
+    occ = pad.reshape(bh, b, bw, b).any(axis=(1, 3))
+    eight = np.ones((3, 3), bool)
+    lab, n = ndimage.label(ndimage.binary_dilation(occ, structure=eight), structure=eight)
+    if n > SAT_MAX_BOXES:
+        return None
+    boxes = []
+    for i, sl in enumerate(ndimage.find_objects(lab), start=1):
+        y0, y1 = sl[0].start * b, min(h, sl[0].stop * b)
+        x0, x1 = sl[1].start * b, min(w, sl[1].stop * b)
+        own = np.repeat(np.repeat(lab[sl] == i, b, 0), b, 1)[:y1 - y0, :x1 - x0]
+        boxes.append(((y0, y1, x0, x1), own))
+    if sum((y1 - y0) * (x1 - x0) for (y0, y1, x0, x1), _ in boxes) > SAT_MAX_AREA * h * w:
+        return None
+    return boxes
+
+
+def _saturated_blend(out: np.ndarray, sky: np.ndarray, near: np.ndarray, scale: float, touched: bool = False):
+    """飽和區換成目標顏色（亮度取三色最大值），邊緣柔和混合。touched：另外回傳有改到的像素（柔邊 > 0）。"""
     region = ndimage.binary_dilation(near, iterations=2)
     soft = ndimage.gaussian_filter(region.astype(np.float32), 1.5)
     target = out.copy()
@@ -195,7 +251,8 @@ def _apply_gains(image: np.ndarray, gains, sky, tops: list[float], scale: float 
         bright = patch.max(axis=0)
         t = sky[:, 0, 0, None, None] + (bright - sky.max())[None] * col[:, None, None]
         target[:, y0:y1, x0:x1][:, comp] = t[:, comp]
-    return out + soft[None] * (target - out)
+    res = out + soft[None] * (target - out)
+    return (res, soft > 0) if touched else res
 
 
 register(ColorCalibration())
@@ -260,10 +317,9 @@ class ColorGrade(Tool):
         ]
 
     def apply(self, img: np.ndarray, params: dict, ctx: Ctx, linear: bool) -> np.ndarray:
-        p = np.clip(img, 0, 1)
-        if p.shape[0] < 3:
+        if img.shape[0] < 3:
             # 單色：只有色輪的明暗有意義
-            Y = p[0]
+            Y = np.clip(img[0], 0, 1)
             out = Y.copy()
             for z, w in self._zones(Y):
                 out += w * float(params.get(f"{z}_l", 0)) * 0.15
@@ -274,43 +330,66 @@ class ColorGrade(Tool):
                              float(params.get("sel_shift", 0)), float(params.get("sel_sat", 1)),
                              float(params.get("sel_light", 0))))
         sat, vib = float(params.get("saturation", 1)), float(params.get("vibrance", 0))
-        if ops_list or abs(sat - 1) > 1e-3 or abs(vib) > 1e-3:
+        lch = bool(ops_list) or abs(sat - 1) > 1e-3 or abs(vib) > 1e-3
+        protect = float(params.get("protect", 0.5))
+        wheels = {z: (float(params.get(f"{z}_a", 0)), float(params.get(f"{z}_l", 0)),
+                      ops.hue_rgb(float(params.get(f"{z}_h", 0)))[:, None, None]) for z in ("sh", "mid", "hi")}
+        g = float(params.get("scnr", 0))
+        # 全部是逐像素運算：切成橫條平行算（ops.map_rows，結果跟整張算逐位元相同；NGC1499 完整解析度 4.4 → 0.9 秒）
+        h = img.shape[1]
+        cached = None
+        if lch:
             # 輸入的 OKLCh 依輸入快取（拖滑桿時輸入不變，只重算調整的部分）
             key = ("oklch", ctx.layer)
             if key not in ctx.cache:
-                lab = ops.rgb_to_oklab(p)
-                ctx.cache[key] = (lab[0], np.hypot(lab[1], lab[2]), np.degrees(np.arctan2(lab[2], lab[1])) % 360,
-                                  ops.luminance(p))
-            Lk, C, H, Y_in = ctx.cache[key]
-            for center, width, shift, csc, light in ops_list:
-                w = ops.angular_weight(H, center, width, width * 0.5) * ops.smoothstep(0.005, 0.03, C)
-                H = (H + shift * w) % 360
-                C = C * (1 + (csc - 1) * w)
-                Lk = Lk + light * w
-                ctx.check()
-            if abs(sat - 1) > 1e-3 or abs(vib) > 1e-3:
-                protect = float(params.get("protect", 0.5))
-                Y = Y_in
-                guard = 1 - protect * (1 - ops.smoothstep(0.08, 0.35, Y))
-                boost = (sat - 1) + vib * (1 - ops.smoothstep(0.0, 0.18, C))
-                C = C * np.maximum(0, 1 + boost * guard)
-            hr = np.radians(H)
-            p = ops.oklab_to_rgb(np.stack([Lk, C * np.cos(hr), C * np.sin(hr)]))
-        # 色輪：依亮度分三區各加一個色偏與明暗
-        Y = ops.luminance(p)
-        add = np.zeros_like(p)
-        for z, w in self._zones(Y):
-            amt, light = float(params.get(f"{z}_a", 0)), float(params.get(f"{z}_l", 0))
-            if abs(amt) > 1e-4:
-                add += w[None] * (ops.hue_rgb(float(params.get(f"{z}_h", 0)))[:, None, None] * amt * 0.12)
-            if abs(light) > 1e-4:
-                add += w[None] * light * 0.15
-        p = p + add
-        g = float(params.get("scnr", 0))
-        if g > 1e-4:
-            neutral = (p[0] + p[2]) * 0.5
-            p[1] = p[1] - np.maximum(p[1] - neutral, 0) * g
-        return np.clip(p, 0, 1).astype(np.float32)
+                arrs = tuple(np.empty(img.shape[1:], np.float32) for _ in range(4))
+
+                def forward(sl: slice) -> None:
+                    q = np.clip(img[:, sl], 0, 1)
+                    lab = ops.rgb_to_oklab(q)
+                    arrs[0][sl] = lab[0]
+                    arrs[1][sl] = np.hypot(lab[1], lab[2])
+                    arrs[2][sl] = np.degrees(np.arctan2(lab[2], lab[1])) % 360
+                    arrs[3][sl] = ops.luminance(q)
+
+                ops.map_rows(forward, h, check=ctx.check)
+                ctx.cache[key] = arrs
+            cached = ctx.cache[key]
+        out = np.empty(img.shape, np.float32)
+
+        def body(sl: slice) -> None:
+            if cached is not None:
+                Lk, C, H, Y_in = (a[sl] for a in cached)
+                for center, width, shift, csc, light in ops_list:
+                    w = ops.angular_weight(H, center, width, width * 0.5) * ops.smoothstep(0.005, 0.03, C)
+                    H = (H + shift * w) % 360
+                    C = C * (1 + (csc - 1) * w)
+                    Lk = Lk + light * w
+                if abs(sat - 1) > 1e-3 or abs(vib) > 1e-3:
+                    guard = 1 - protect * (1 - ops.smoothstep(0.08, 0.35, Y_in))
+                    boost = (sat - 1) + vib * (1 - ops.smoothstep(0.0, 0.18, C))
+                    C = C * np.maximum(0, 1 + boost * guard)
+                hr = np.radians(H)
+                p = ops.oklab_to_rgb(np.stack([Lk, C * np.cos(hr), C * np.sin(hr)]))
+            else:
+                p = np.clip(img[:, sl], 0, 1)
+            # 色輪：依亮度分三區各加一個色偏與明暗
+            Y = ops.luminance(p)
+            add = np.zeros_like(p)
+            for z, w in self._zones(Y):
+                amt, light, tint = wheels[z]
+                if abs(amt) > 1e-4:
+                    add += w[None] * (tint * amt * 0.12)
+                if abs(light) > 1e-4:
+                    add += w[None] * light * 0.15
+            p = p + add
+            if g > 1e-4:
+                neutral = (p[0] + p[2]) * 0.5
+                p[1] = p[1] - np.maximum(p[1] - neutral, 0) * g
+            out[:, sl] = np.clip(p, 0, 1)
+
+        ops.map_rows(body, h, check=ctx.check)
+        return out
 
     @staticmethod
     def _zones(Y: np.ndarray):

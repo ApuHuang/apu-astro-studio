@@ -1,11 +1,12 @@
-"""後製速度量測：用一張實拍影像跑預設流程，模擬「改第 k 步的參數」之後要等多久。
+"""後製速度量測：用一張實拍影像跑標準流程（--apu：阿噗流程），模擬「改第 k 步的參數」之後要等多久。
 
     .venv\\Scripts\\python tools\\bench_studio.py <影像> [--full] [--repeat 2]
 
 量的東西（每一步各量一次，改參數的方式是加一個不影響結果的參數，讓那一步和下游的快取失效）：
 - 互動層→成品：拖曳中畫面要等多久（現在介面顯示的是選到的那一步；之後要改成一律顯示成品，所以量成品）
 - 快速層→這一步／→成品：放手後的預覽（現在的行為／改成顯示成品之後）
-- 完整解析度→成品（--full）：背景的完整解析度要多久（會跟介面搶 CPU／顯示卡）
+- 完整解析度→成品（--full）：背景的完整解析度要多久（會跟介面搶 CPU／顯示卡）。跟介面一樣接在同一組參數的
+  快速層後面算（讀得到快速層量的整張統計）；不要再改參數，不然完整解析度要自己量白平衡、天空，多 9～10 秒
 另外列出第一次開檔時每一步在快速層、完整解析度各花多少。
 """
 
@@ -60,7 +61,7 @@ def main() -> int:
           f"（{'彩色' if src.color else '單色'}，濾鏡 {src.narrowband or '寬頻'}）")
     chain = ch.Chain()
     chain.set_source(src)
-    chain.steps = (ch.apu_steps if args.apu else ch.default_steps)(src.color, src.narrowband)
+    chain.steps = (ch.apu_steps if args.apu else ch.standard_steps)(src.color, src.narrowband)
     steps = chain.steps
     last = len(steps) - 1
     print(f"快速層縮小 {chain.quick_factor()} 倍，互動層再縮 {ch.INTER_FACTOR} 倍（互動層{'有' if chain.inter_ok() else '不'}用）")
@@ -97,7 +98,6 @@ def main() -> int:
             whole = sorted(((sec, kd) for _i, kd, sec in _t + tim), reverse=True)[:2]
             slow = "、".join(f"{get(kd).title.zh} {sec:.2f}" for sec, kd in whole)
             if args.full:
-                touch(s)
                 rows["完整→成品"].append(timed(chain, last, "full")[0])
         cells = "".join(f"{statistics.median(v):10.2f}" if v else f"{'—':>10}" for v in rows.values())
         print(f"{k + 1:>2} {name(s):<16}{cells}   {slow}")
