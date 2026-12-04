@@ -93,6 +93,18 @@ def map_rows(fn: Callable[[slice], None], height: int, rows: int = ROW_CHUNK,
         raise
 
 
+def rows_apply(fn: Callable[[np.ndarray], np.ndarray], img: np.ndarray,
+               check: Callable[[], None] = lambda: None) -> np.ndarray:
+    """逐像素的 fn（(C, h, W) → (C, h, W)）分條平行套到 img 上，回傳 float32（見 map_rows）。"""
+    out = np.empty(img.shape, np.float32)
+
+    def job(sl: slice) -> None:
+        out[:, sl] = fn(img[:, sl])
+
+    map_rows(job, img.shape[1], check=check)
+    return out
+
+
 # ---------------------------------------------------------------------- 顯示用的自動拉伸（線性影像看得到東西）
 
 

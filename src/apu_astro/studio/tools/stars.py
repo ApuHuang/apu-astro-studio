@@ -1302,28 +1302,35 @@ class StarMerge(Tool):
         if state.phase.get("stars") == "linear":
             black = [0.0] * len(stars)
             stars = ops.arcsinh_stretch(stars, float(params.get("beta", 60.0)) * 50, black)
-        stars = np.clip(stars, 0, 1)
         r = float(params.get("reduce", 0.0))
-        if r > 0:
-            small = np.stack([ndimage.grey_erosion(s, size=(3, 3)) for s in stars])
-            stars = stars + (small - stars) * r
-            stars *= 1 - 0.4 * r
+        # 縮星要看鄰居（3×3 侵蝕）：先整張做好，其他都是逐像素，分條平行（ops.map_rows，結果跟整張相同）
+        small = np.stack([ndimage.grey_erosion(s, size=(3, 3)) for s in np.clip(stars, 0, 1)]) if r > 0 else None
         dm = float(params.get("demagenta", 0.0))
-        if stars.shape[0] >= 3 and dm > 0:
-            excess = np.maximum(np.minimum(stars[0], stars[2]) - stars[1], 0)
-            stars = stars.copy()
-            stars[0] -= excess * dm
-            stars[2] -= excess * dm
         sat = float(params.get("saturation", 1.2))
-        if stars.shape[0] >= 3 and abs(sat - 1) > 1e-3:
-            Y = ops.luminance(stars)
-            stars = np.clip(Y[None] + (stars - Y[None]) * sat, 0, 1)
-        stars = stars * float(params.get("brightness", 1.0))
-        if params.get("mode", "screen") == "add":
-            merged = base + stars
-        else:
-            merged = 1 - (1 - np.clip(base, 0, 1)) * (1 - np.clip(stars, 0, 1))
-        out.layers = {"main": np.clip(merged, 0, 1).astype(np.float32)}
+        bright = float(params.get("brightness", 1.0))
+        add = params.get("mode", "screen") == "add"
+        h = stars.shape[1]
+        merged_all = np.empty((max(base.shape[0], stars.shape[0]), h, stars.shape[2]), np.float32)
+
+        def body(sl: slice) -> None:
+            st = np.clip(stars[:, sl], 0, 1)
+            if small is not None:
+                st = st + (small[:, sl] - st) * r
+                st *= 1 - 0.4 * r
+            if st.shape[0] >= 3 and dm > 0:
+                excess = np.maximum(np.minimum(st[0], st[2]) - st[1], 0)
+                st[0] -= excess * dm
+                st[2] -= excess * dm
+            if st.shape[0] >= 3 and abs(sat - 1) > 1e-3:
+                Y = ops.luminance(st)
+                st = np.clip(Y[None] + (st - Y[None]) * sat, 0, 1)
+            st = st * bright
+            b = base[:, sl]
+            merged = b + st if add else 1 - (1 - np.clip(b, 0, 1)) * (1 - np.clip(st, 0, 1))
+            merged_all[:, sl] = np.clip(merged, 0, 1)
+
+        ops.map_rows(body, h, check=ctx.check)
+        out.layers = {"main": merged_all}
         out.phase = {"main": "nonlinear"}
         out.notes = {"main": dict(state.notes.get("starless", {}))}
         return out
