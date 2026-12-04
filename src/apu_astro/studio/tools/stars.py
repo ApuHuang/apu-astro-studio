@@ -45,6 +45,22 @@ def _label_max(values: np.ndarray, lab: np.ndarray, n: int, where: np.ndarray | 
     return out
 
 
+def _local_extreme(a: np.ndarray, ys: np.ndarray, xs: np.ndarray, size: int, fn) -> np.ndarray:
+    """a 在 (ys, xs) 這些點的 size×size 最大值（fn＝np.fmax）或最小值（np.fmin）。跟整張的 ndimage.maximum_filter／
+    minimum_filter（reflect 邊界）在這些點逐點相同：窗口超出影像的那幾格鏡射回來的像素本來就在窗口裡，夾在影像內就好
+    （影像至少要跟窗口一樣大，呼叫端檢查）。只用到少數點時比整張濾波快很多（1800 萬像素整張 3×3 一次 0.32 秒）。"""
+    h, w = a.shape
+    r = size // 2
+    flat = a.ravel()
+    out = flat[ys * w + xs]
+    for dy in range(-r, r + 1):
+        row = np.clip(ys + dy, 0, h - 1) * w
+        for dx in range(-r, r + 1):
+            if dy or dx:
+                out = fn(out, flat[row + np.clip(xs + dx, 0, w - 1)])
+    return out
+
+
 def _background(L: np.ndarray, f: int = 8) -> np.ndarray:
     """不受星點影響的背景：f×f 區塊取中位數 → 再取 7×7 中位數 → 放大回原尺寸。
     （用高斯模糊當背景的話，亮星附近的背景會被星點拉高，星暈、繞射芒反而變成負的）"""
@@ -202,7 +218,8 @@ def _halo_profile(planes: np.ndarray, cy: float, cx: float, base: float, r_core:
 
 
 def halo_spike_mask(L: np.ndarray, stars, scale: float, noise_boost: float = 1.0,
-                    core_r: np.ndarray | None = None, angle=NOT_GIVEN, planes: np.ndarray | None = None):
+                    core_r: np.ndarray | None = None, angle=NOT_GIVEN, planes: np.ndarray | None = None,
+                    bg: np.ndarray | None = None):
     """亮星的星暈與繞射芒（星點偵測只抓到星心，亮星外圍的光暈、十字芒會留在無星圖上）。
 
     1. 繞射芒方向：angle（原圖上量好的，見 estimate_spike_angle）；沒給就在這裡量
@@ -214,12 +231,13 @@ def halo_spike_mask(L: np.ndarray, stars, scale: float, noise_boost: float = 1.0
     3. 有給 planes 和 core_r 時，星暈改用扣的（_halo_profile）：只挖掉內圈，外面扣掉量到的星暈剖面。
        以前整個星暈挖掉補：星暈其實比量到的範圍遠，邊界上還有星暈的光，補出來是一塊比四周亮的圓盤
        （LBN576 的亮星），而且密集星場一大片被補掉、星雲紋理沒了。
+    bg：_background(L) 算好的話傳進來（bright_neighbours 也用同一張）。
     回傳 (遮罩, 繞射芒方向, 要扣掉的星暈 (C, H, W) 或 None)。
     """
     if len(stars.y) == 0:
         return None, None, None
     h, w = L.shape
-    hp = (L - _background(L)).astype(np.float32)
+    hp = (L - (_background(L) if bg is None else bg)).astype(np.float32)
     sample = hp[:: max(1, h // 512), :: max(1, w // 512)]
     sigma = 1.4826 * float(np.median(np.abs(sample - np.median(sample)))) * noise_boost
     peak = np.array([hp[int(round(y)), int(round(x))] for y, x in zip(np.clip(stars.y, 0, h - 1),
@@ -774,10 +792,23 @@ def flat_tops(hp: np.ndarray, scale: float) -> np.ndarray:
     一顆平頂在 1.19 的亮星，因為區域裡別處有 2.08 就不算飽和，又因為平頂不尖銳被當成星雲留在無星圖上）。"""
     sample = hp[:: max(1, hp.shape[0] // 512), :: max(1, hp.shape[1] // 512)]
     sigma = 1.4826 * float(np.median(np.abs(sample - np.median(sample)))) + 1e-12
-    size = 2 * int(np.ceil(6.0 / max(scale, 1e-6))) + 1
-    top = ndimage.maximum_filter(hp, size=max(size, 3))
-    low = ndimage.minimum_filter(hp, size=3)
-    return (hp >= 0.90 * top) & (low >= 0.85 * top) & (top > 50 * sigma)
+    size = max(2 * int(np.ceil(6.0 / max(scale, 1e-6))) + 1, 3)
+    # 會過的像素一定 hp ≥ 0.9·top > 45σ：只在 hp > 40σ 的像素算附近最大值、3×3 最小值（結果跟整張濾波相同）。
+    # 太多（整片很亮的星雲、星系核心）時整張濾波比較快
+    ys, xs = np.nonzero(hp > 40 * sigma)
+    if min(hp.shape) < size or ys.size > FLAT_SPARSE_MAX * hp.size:
+        top = ndimage.maximum_filter(hp, size=size)
+        low = ndimage.minimum_filter(hp, size=3)
+        return (hp >= 0.90 * top) & (low >= 0.85 * top) & (top > 50 * sigma)
+    top = _local_extreme(hp, ys, xs, size, np.fmax)
+    low = _local_extreme(hp, ys, xs, 3, np.fmin)
+    ok = (hp[ys, xs] >= 0.90 * top) & (low >= 0.85 * top) & (top > 50 * sigma)
+    out = np.zeros(hp.shape, bool)
+    out[ys[ok], xs[ok]] = True
+    return out
+
+
+FLAT_SPARSE_MAX = 0.02    # flat_tops：候選像素超過整張的這個比例就整張濾波
 
 
 def saturated_tops(hp: np.ndarray, scale: float) -> np.ndarray:
@@ -794,11 +825,15 @@ def star_like(L: np.ndarray, stars, scale: float, hp: np.ndarray | None = None,
     hp = L - _background(L) if hp is None else hp
     fine = L - ops.blur(L, max(1.5 / max(scale, 1e-6), 1.0))
     h, w = L.shape
-    fmax = ndimage.maximum_filter(fine, size=3)
-    hmax = ndimage.maximum_filter(hp, size=3)
     y = np.clip(np.round(stars.y).astype(int), 0, h - 1)
     x = np.clip(np.round(stars.x).astype(int), 0, w - 1)
-    sharp = fmax[y, x] / np.maximum(hmax[y, x], 1e-12) >= sharp_limit(scale)
+    if min(h, w) >= 3:        # 只在星的位置取 3×3 最大值（跟整張濾波相同，見 _local_extreme）
+        fmax = _local_extreme(fine, y, x, 3, np.fmax)
+        hmax = _local_extreme(hp, y, x, 3, np.fmax)
+    else:
+        fmax = ndimage.maximum_filter(fine, size=3)[y, x]
+        hmax = ndimage.maximum_filter(hp, size=3)[y, x]
+    sharp = fmax / np.maximum(hmax, 1e-12) >= sharp_limit(scale)
     round_ = anisotropy(L, stars, scale) < ANISOTROPY
     # 飽和的平頂星核尖銳度接近 0：用平頂判斷（找星自己的飽和旗標只認得整張最亮的那顆）
     flat = saturated_tops(hp, scale) if flat is None else flat
@@ -818,8 +853,12 @@ def recenter_stars(L: np.ndarray, stars, scale: float):
     if n != len(stars.y):                  # 對不上（不該發生）：照原樣
         return stars
     size = 2 * max(2, int(round(3.0 / max(scale, 1e-6)))) + 1
-    peaks = (Ls == ndimage.maximum_filter(Ls, size=size)) & stars.mask
-    py, px = np.nonzero(peaks)
+    if min(Ls.shape) >= size:        # 只在星的遮罩裡算附近最大值（跟整張濾波相同，見 _local_extreme）
+        my, mx = np.nonzero(stars.mask)
+        top = Ls[my, mx] == _local_extreme(Ls, my, mx, size, np.fmax)
+        py, px = my[top], mx[top]
+    else:
+        py, px = np.nonzero((Ls == ndimage.maximum_filter(Ls, size=size)) & stars.mask)
     comp = lab[py, px]
     cmax = _label_max(Ls, lab, n)
     ok = Ls[py, px] >= 0.25 * cmax[comp]
@@ -900,10 +939,12 @@ def dark_rings(L: np.ndarray, stars, radius: np.ndarray, scale: float) -> np.nda
     return mask
 
 
-def bright_neighbours(L: np.ndarray, mask: np.ndarray, scale: float, noise_boost: float = 1.0) -> np.ndarray:
+def bright_neighbours(L: np.ndarray, mask: np.ndarray, scale: float, noise_boost: float = 1.0,
+                      bg: np.ndarray | None = None) -> np.ndarray:
     """遮罩附近（12 px 內）亮而緊湊的結構（星點大小）：一起遮住。不然補的時候會把它的亮光抹進補的區域，
-    變成一團白斑（例如雙星被找星當成細長的星雲纖維排除，就在旁邊星點的遮罩外面）。大片的亮結構（星雲）不納入。"""
-    bg = _background(L)
+    變成一團白斑（例如雙星被找星當成細長的星雲纖維排除，就在旁邊星點的遮罩外面）。大片的亮結構（星雲）不納入。
+    bg：_background(L) 算好的話傳進來。"""
+    bg = _background(L) if bg is None else bg
     hp = L - bg
     sample = hp[:: max(1, L.shape[0] // 512), :: max(1, L.shape[1] // 512)]
     sigma = 1.4826 * float(np.median(np.abs(sample - np.median(sample)))) * noise_boost
@@ -1173,6 +1214,7 @@ class StarSplit(Tool):
         img_all, L_all = img, L
         img = img - wings
         L = img.mean(axis=0)
+        bg = _background(L)                            # 星暈、繞射芒和旁邊的亮點都用這一張（以前各算一次，0.5 秒）
         core_r = model.hole
         mask = _discs(L.shape, stars.y, stars.x, core_r + grow)
         ctx.check()
@@ -1186,12 +1228,12 @@ class StarSplit(Tool):
                     if op[0] in ("flip_h", "flip_v"):
                         given = (-given) % 90
             extra, angle, halos = halo_spike_mask(L, stars, ctx.scale, float(ratio[0]) if ratio else 1.0, core_r,
-                                                  given, img)
+                                                  given, img, bg=bg)
             if extra is not None:
                 mask |= extra
             ctx.view["spike_angle"] = angle
         ratio = state.notes.get("main", {}).get("noise_ratio")
-        mask |= bright_neighbours(L, mask, ctx.scale, float(ratio[0]) if ratio else 1.0)
+        mask |= bright_neighbours(L, mask, ctx.scale, float(ratio[0]) if ratio else 1.0, bg=bg)
         mask |= dark_rings(L, stars, core_r + float(params.get("grow", 2.0)) / ctx.scale, ctx.scale)
         ctx.view["holes"] = mask                       # 實際補掉的範圍（給檢查工具、之後介面顯示用）
         ctx.progress(0.4, "inpaint")

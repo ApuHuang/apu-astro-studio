@@ -304,6 +304,8 @@ class StudioPage(Page):
         kind = str(T("彩色", "colour")) if src.color else str(T("單色", "mono"))
         self.set_status(lambda: str(T(f"已開啟：{shape[-1]} × {shape[-2]}（{kind}），先用縮小的影像處理…",
                                       f"Opened {shape[-1]} × {shape[-2]} ({kind}); processing a preview…")), 0.0)
+        # 去星要的繞射芒方向在原圖上量（約 4 秒）：先在背景量，跟前面幾步同時算（開檔第一次預覽少等幾秒）
+        self.chain.prefetch_spike_angle()
         self._request("quick")
         self._detect_filter(src)
 
@@ -1345,6 +1347,7 @@ class StudioPage(Page):
             self._filter_found(ev[1], ev[2])
         elif kind == "recomposed":
             self.chain.source_changed()
+            self.chain.prefetch_spike_angle()
             self.title_changed.emit()
             self.rail_changed.emit()
             self.schedule(structural=True)

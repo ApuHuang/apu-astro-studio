@@ -69,12 +69,14 @@ def _executor() -> ThreadPoolExecutor:
         return _pool
 
 
-def map_rows(fn: Callable[[slice], None], height: int, rows: int = ROW_CHUNK,
+def map_rows(fn: Callable[[slice], None], height: int, rows: int | None = None,
              check: Callable[[], None] = lambda: None) -> None:
     """把 [0, height) 切成每 rows 列一條，平行呼叫 fn(slice)（numpy 運算時會放開 GIL）。
     只給逐像素的運算用（沒有模糊之類的鄰域運算），結果跟整張一次算逐位元相同；fn 自己把結果寫進預先配置的陣列。
     check：每條開始前呼叫（取消）；有一條丟例外就取消還沒開始的、等跑到一半的結束，再丟出來。
     fn 裡不要再呼叫 map_rows（共用同一個執行緒池，會互等）。"""
+    rows = rows or ROW_CHUNK
+
     def job(sl: slice) -> None:
         check()
         fn(sl)

@@ -562,6 +562,110 @@ def test_flat_tops_finds_saturated_star_below_global_max():
     assert flat[60, 60] and not flat[150, 150]
 
 
+def _sparse_field(h=300, w=420, seed=5) -> np.ndarray:
+    """只算部分像素的加速（0.3.0）要跟整張算逐位元相同：幾顆平頂飽和星（含貼邊、靠很近的一對）＋一顆大的核心。"""
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    img = rng.normal(0.05, 0.004, (3, h, w)).astype(np.float32)
+    for cy, cx, r in ((40, 60, 2.5), (0, 200, 3.0), (150, 417, 2.0), (220, 100, 3.0), (224, 108, 3.0), (150, 250, 14.0)):
+        prof = 3.0 * np.exp(-((yy - cy) ** 2 + (xx - cx) ** 2) / (2 * r * r))
+        for c, k in enumerate((0.9, 1.0, 1.2)):
+            img[c] = np.maximum(img[c], np.minimum(rng.uniform(0.93, 0.97), prof * k))
+    return img
+
+
+def test_saturation_mask_matches_full_filter():
+    from scipy import ndimage
+
+    from apu_astro.studio import psf
+    img = _sparse_field()
+    tops = [float(c.max()) for c in img]
+    ref = np.zeros(img.shape[1:], bool)
+    for c, top in zip(img, tops):
+        ref |= (c >= 0.88 * top) & (ndimage.minimum_filter(c, size=3) >= 0.85 * top)
+    ref = ndimage.binary_dilation(ref, iterations=1)
+    assert ref.any() and np.array_equal(psf.saturation_mask(img, tops=tops), ref)
+
+
+def test_color_cal_saturated_boxes_match_whole_image():
+    from apu_astro.studio import psf
+    from apu_astro.studio.tools import color as tcolor
+    img = _sparse_field()
+    tops = [float(c.max()) for c in img]
+    sky = [float(np.median(c)) for c in img]
+    near = psf.saturation_mask(img, tops=tops)
+    assert tcolor._saturated_boxes(near) is not None              # 這張要走分框的路
+    for scale in (1.0, 3.0):
+        out = tcolor._apply_gains(img, (0.93, 1.0, 1.11), sky, tops, scale, near)
+        g = np.asarray((0.93, 1.0, 1.11), np.float32)[:, None, None]
+        s3 = np.asarray(sky, np.float32)[:, None, None]
+        whole = tcolor._saturated_blend(((img - s3) * g + s3).astype(np.float32), s3, near, scale)
+        assert np.array_equal(out, whole)
+
+
+def test_local_extreme_matches_filters_at_edges():
+    from scipy import ndimage
+
+    from apu_astro.studio.tools import stars as tstars
+    a = np.random.default_rng(1).normal(0, 1, (40, 57)).astype(np.float32)
+    ys, xs = np.mgrid[0:40, 0:57]
+    ys, xs = ys.ravel(), xs.ravel()
+    for size in (3, 7, 13):
+        assert np.array_equal(tstars._local_extreme(a, ys, xs, size, np.fmax), ndimage.maximum_filter(a, size).ravel())
+        assert np.array_equal(tstars._local_extreme(a, ys, xs, size, np.fmin), ndimage.minimum_filter(a, size).ravel())
+
+
+def test_flat_tops_sparse_matches_full_filter():
+    from scipy import ndimage
+
+    from apu_astro.studio.tools import stars as tstars
+    img = _sparse_field()
+    L = img.mean(axis=0)
+    hp = (L - tstars._background(L)).astype(np.float32)
+    for scale in (1.0, 3.0):
+        sample = hp[:: max(1, hp.shape[0] // 512), :: max(1, hp.shape[1] // 512)]
+        sigma = 1.4826 * float(np.median(np.abs(sample - np.median(sample)))) + 1e-12
+        size = max(2 * int(np.ceil(6.0 / scale)) + 1, 3)
+        top = ndimage.maximum_filter(hp, size=size)
+        low = ndimage.minimum_filter(hp, size=3)
+        ref = (hp >= 0.90 * top) & (low >= 0.85 * top) & (top > 50 * sigma)
+        assert ref.any() and np.array_equal(tstars.flat_tops(hp, scale), ref)
+
+
+def test_harmonic_fill_holes_only_matches_whole_image():
+    # CPU 的 Jacobi 只算洞裡（沒有 NVIDIA 顯示卡時），跟整張算逐位元相同
+    from apu_astro.studio import backend
+    rng = np.random.default_rng(2)
+    u = rng.normal(0.1, 0.01, (61, 83)).astype(np.float32)
+    v = rng.normal(0.1, 0.01, (61, 83)).astype(np.float32)
+    known = rng.uniform(0, 1, u.shape) > 0.1
+    known[0, :5] = False                     # 洞貼邊
+    ref = u
+    for _ in range(30):
+        ref = np.where(known, v, backend._avg4(np, ref))
+    assert np.array_equal(backend._jacobi_holes(u, v, known, 30), ref)
+
+
+def test_row_parallel_tools_match_whole_image():
+    # 調色、拉伸、合成星點分條平行算（ops.map_rows），跟整張一次算逐位元相同
+    img = np.clip(_star_field(h=203, w=150) * 3, 0, 1).astype(np.float32)
+    whole = {}
+    old_chunk = ops.ROW_CHUNK
+    for rows in (10_000, 16):
+        ops.ROW_CHUNK = rows
+        try:
+            g = get("color_grade")
+            p = dict(g.defaults(), vibrance=0.3, palette="sho_gold", sel_on=True, mid_a=0.3, mid_h=40, scnr=0.4)
+            r1 = g.apply(img, p, Ctx(scale=1.0, layer="starless"), False)
+            s = get("stretch")
+            r2 = s.apply(img * 0.1, dict(s.defaults(), method="arcsinh"), Ctx(scale=1.0, layer="stars"), True)
+            whole.setdefault("grade", r1)
+            whole.setdefault("stretch", r2)
+            assert np.array_equal(whole["grade"], r1) and np.array_equal(whole["stretch"], r2)
+        finally:
+            ops.ROW_CHUNK = old_chunk
+
+
 def test_deconvolution_does_not_dig_dark_rings():
     # 反摺積不准讓星點旁邊比局部背景暗 1σ 以上（暗環在 AI 降噪後很明顯，去星時變成暗洞）
     img = _elliptical_field(cov=((2.5, 0.0), (0.0, 2.5)))

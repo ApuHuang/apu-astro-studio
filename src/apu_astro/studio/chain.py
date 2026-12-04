@@ -313,6 +313,10 @@ class Chain:
         self.region: tuple[int, int, int, int] | None = None    # 預覽區（來源影像的座標 y0, x0, y1, x1）
         self._source_psf = None                                    # 原圖的星點形狀（反摺積用，量一次）
         self._spike_angle: object = "unset"                        # 原圖的繞射芒方向（去星用，量一次）
+        self._spike_rev = -1                                       # _spike_angle 是哪一版來源量的
+        # 量繞射芒方向（完整解析度約 4 秒）用自己的鎖：不占住 _lock，別的執行緒（介面查快取）不會被卡住；
+        # 開檔後先在背景量（prefetch_spike_angle），第一次去星時多半已經量好
+        self._spike_lock = threading.Lock()
 
     # ---------- 設定
 
@@ -784,16 +788,40 @@ class Chain:
             return self._source_psf
 
     def source_spike_angle(self):
-        """原圖（完整解析度）的繞射芒方向（度）或 None，第一次用到時量。"""
-        with self._lock:
-            if self._spike_angle == "unset" and self.source is not None:
-                from apu_processing import api as papi
-                from .tools import stars as tstars
-                L = ops.planes(self.source.image).mean(axis=0)
-                found = papi.find_stars(L, 5.0)
-                found = tstars.keep_stars(found, tstars.star_like(L, found, 1.0))
-                self._spike_angle = tstars.estimate_spike_angle(L, found, 1.0)
-            return None if self._spike_angle == "unset" else self._spike_angle
+        """原圖（完整解析度）的繞射芒方向（度）或 None，第一次用到時量（背景正在量的話等它）。"""
+        with self._spike_lock:
+            with self._lock:
+                src, rev = self.source, self.source_revision
+                if self._spike_rev == rev:
+                    return self._spike_angle
+            if src is None:
+                return None
+            from apu_processing import api as papi
+            from .tools import stars as tstars
+            L = ops.planes(src.image).mean(axis=0)
+            found = papi.find_stars(L, 5.0)
+            bg = tstars._background(L)              # star_like、estimate_spike_angle 共用（以前各算一次）
+            found = tstars.keep_stars(found, tstars.star_like(L, found, 1.0, L - bg))
+            angle = tstars.estimate_spike_angle(L, found, 1.0, (L - bg).astype(np.float32))
+            with self._lock:
+                if self.source_revision == rev:     # 量的時候換了來源：這個結果不要
+                    self._spike_angle, self._spike_rev = angle, rev
+            return angle
+
+    def prefetch_spike_angle(self) -> threading.Thread | None:
+        """開檔後在背景先量繞射芒方向（有啟用的去星步驟才量）。回傳執行緒（測試、關頁面時可以等它）。"""
+        if self.source is None or not any(s.kind == "star_split" and s.enabled and s.params.get("spikes", True)
+                                          for s in self.steps):
+            return None
+        t = threading.Thread(target=self._prefetch_spike, name="studio-spike-angle", daemon=True)
+        t.start()
+        return t
+
+    def _prefetch_spike(self) -> None:
+        try:
+            self.source_spike_angle()
+        except Exception:  # noqa: BLE001  背景先量失敗沒關係：去星時會再量一次（那時的錯誤照常回報）
+            pass
 
     def _quick_input(self, index: int, keys: list[str], required: bool = True) -> State | None:
         """第 index 步在快速預覽的輸入（前一步的結果）。required=False 時還沒算好就回傳 None。"""
