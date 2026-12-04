@@ -143,6 +143,8 @@ def fit_locus(x: np.ndarray, y: np.ndarray, clip: float = 3.0, iters: int = 5, b
     """總最小平方直線（垂直距離），sigma clipping 去掉雙星、離群點；bootstrap 估 offset、along 的誤差。"""
     pts = np.column_stack([x, y]).astype(float)
     keep = np.isfinite(pts).all(axis=1)
+    if not keep.any():  # 不然先對空陣列取中位數（Mean of empty slice 警告）、SVD 再丟 IndexError；呼叫的地方本來就接例外
+        raise ValueError("色軌沒有量到星")
 
     def solve(sel):
         q = pts[sel]
