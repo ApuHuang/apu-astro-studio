@@ -5,7 +5,7 @@
 
 ## 0.3.1
 
-內含組件：APU Pick 0.9.0、APU Photons 0.5.0、APU Processing 0.2.4。只改速度，出圖跟 0.3.0 逐位元相同。
+內含組件：APU Pick 0.9.0、APU Photons 0.5.0、APU Processing 0.2.4。只改速度。
 
 ### 後製：處理速度（跟 0.3.0 比；NGC1499 標準，`tools/bench_studio.py --full`，同一台 Ryzen 5 5600X＋NVIDIA）
 - 完整解析度：開檔第一次 27.7 → 22.4 秒；改無星圖拉伸後 6.6 → 1.2、改調色 3.6 → 0.6、改星點拉伸 1.4 → 0.3 秒
