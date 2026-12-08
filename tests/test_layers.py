@@ -272,6 +272,35 @@ def test_auto_region_when_zoomed_in(app, window, tmp_path):
     assert page.wait_idle(0)
 
 
+def test_auto_region_ignores_small_shifts_when_view_exceeds_region_max(app, window, tmp_path, monkeypatch):
+    """2026-12-08 使用者回報：放大平移後預覽區一直重算。看得到的範圍比 REGION_MAX 大時「還在預覽區裡」永遠不成立，
+    每次畫面更新量到的框差 1 px 就清掉快取重算。移動不到邊長 10% 不換；平移得多才換。"""
+    monkeypatch.setattr(ch, "REGION_MAX", 120)
+    p = tmp_path / "m.xisf"
+    _write_xisf(p, _star_field(480, 640))
+    window.step.set("process")
+    page = window.page("process")
+    page.open_paths([p])
+    pump(app, 30, lambda: page.chain.source is not None and not page.loading)
+    last = len(page.chain.steps) - 1
+    pump(app, 90, lambda: page.chain.cached(last, "quick") is not None and page._job is None)
+    page.image.resize(400, 300)
+    page.image.set_zoom(2.0 / page.image.devicePixelRatioF())
+    pump(app, 30, lambda: page.chain.region is not None)
+    pump(app, 60, lambda: page.image.inset is not None and page._job is None)
+    region = page.chain.region
+    assert page._region_auto and region[2] - region[0] <= 120
+    for d in (2.0, -3.0, 5.0):                 # 量到的框差幾 px：不換
+        page.image.cx += d
+        page._auto_region()
+        assert page.chain.region == region
+    page.image.cx += 60
+    page._auto_region()
+    assert page.chain.region != region and page._region_auto
+    page.close_page()
+    assert page.wait_idle(0)
+
+
 def _branch_steps():
     return [ch.new_step("gradient"), ch.new_step("star_split"),
             ch.new_step("stretch", "starless", method="auto"), ch.new_step("stretch", "stars", method="arcsinh"),

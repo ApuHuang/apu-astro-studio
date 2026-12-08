@@ -44,6 +44,7 @@ THROTTLE_MS = 90            # 拖曳中互動層最快多久更新一次
 RELEASE_MS = 180            # 停止操作多久算「放手」（改用快速層）
 FULL_IDLE_MS = 2000         # 停手多久才在背景算完整解析度（算的時候跟介面搶 CPU／顯示卡；以前 650 ms）
 AUTO_REGION_ZOOM = 0.5      # 放大到這個倍率以上（裝置像素／完整尺寸像素），看得到的範圍自動當成預覽區
+AUTO_REGION_MOVE = 0.1      # 自動預覽區：框移動超過邊長的這個比例才換（平移一點點、量到的框差幾 px 不重算）
 AUTO_REGION_PART = 0.6      # 而且只看得到整張的一部分（小影像整張都看得到時算完整解析度就好）
 RES_LABEL = {"inter": T("互動", "Live"), "quick": T("預覽", "Preview"), "full": T("完整", "Full"),
              "region": T("預覽區", "Area")}
@@ -149,6 +150,8 @@ class StudioPage(Page):
         self.steps_panel.stage_selected.connect(self.select_stage)
         self.steps_panel.preset_action.connect(self._preset_action)
         self.steps_panel.structure_changed.connect(self._structure_changed)
+        # 按箭頭展開／收合只改到清單自己那份；頁面重建清單（改參數、算完）時傳的是這份，要同步（2026-12-08：展開後一改參數就摺回去）
+        self.steps_panel.expanded_changed.connect(lambda s: setattr(self, "expanded", set(s)))
         self.steps_panel.dup_btn.clicked.connect(self.duplicate_step)
         self.steps_panel.up_btn.clicked.connect(lambda: self.move_step(-1))
         self.steps_panel.down_btn.clicked.connect(lambda: self.move_step(1))
@@ -1182,7 +1185,17 @@ class StudioPage(Page):
         cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
         hw, hh = min((x1 - x0) / 2 + px, ch.REGION_MAX / 2), min((y1 - y0) / 2 + py, ch.REGION_MAX / 2)
         src_box = self.chain.map_to_source((cy - hh, cx - hw, cy + hh, cx + hw), self._view_index())
-        if src_box is None or src_box == self.chain.region:
+        if src_box is None:
+            return
+        cur, new = self.chain.region, self.chain.clamp_region(src_box)
+        if cur is not None and self._region_auto:
+            # 移動不到預覽區邊長的 AUTO_REGION_MOVE 就不換（四周多留了 15%，還蓋得住看得到的範圍）。
+            # 2026-12-08：看得到的範圍比 REGION_MAX 大時上面「還在預覽區裡」永遠不成立，每次畫面更新量到的框
+            # 差 1 px 就清掉快取整塊重算（大塊 15 秒），停下來後左下角一直「算預覽區…」
+            tol = AUTO_REGION_MOVE * min(cur[2] - cur[0], cur[3] - cur[1])
+            if all(abs(a - b) <= tol for a, b in zip(new, cur)):
+                return
+        elif new == cur:
             return
         self.chain.set_region(src_box)
         self._region_auto = True

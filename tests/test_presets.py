@@ -165,6 +165,25 @@ def test_standard_view_stages_and_key_sliders(app, window, tmp_path):
         page._job.cancelled.set()
 
 
+def test_expanded_stages_survive_param_change(app, window, tmp_path):
+    # 2026-12-08 使用者回報：按箭頭展開全部階段，改一個參數（清單重建）就摺回去
+    page = _open(app, window, tmp_path, presets.STANDARD)
+    for k in range(4):
+        page.steps_panel._toggle_expand(k)
+    assert page.expanded == {0, 1, 2, 3}
+    page.chain.steps[1].params["smooth"] = 0.9
+    page.schedule()
+    page._fill_steps()
+    assert page.steps_panel.expanded == {0, 1, 2, 3}
+    rows = [page.steps_panel.list.item(r).data(0x0100) for r in range(page.steps_panel.list.count())]
+    assert sum(1 for r in rows if r[0] == "step") >= 8          # 細步驟還列著
+    page.steps_panel._toggle_expand(2)
+    page._fill_steps()
+    assert page.steps_panel.expanded == {0, 1, 3}
+    if page._job:
+        page._job.cancelled.set()
+
+
 def test_preset_switch_save_delete(app, window, tmp_path, monkeypatch):
     page = _open(app, window, tmp_path, presets.STANDARD)
     page.chain.steps[1].params["smooth"] = 0.95          # 改過參數：換預設集要先問
