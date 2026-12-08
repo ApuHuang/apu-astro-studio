@@ -84,6 +84,9 @@ def main() -> int:
                 sp.setSizes([lw, max(100, sp.width() - lw - rw), rw])
         page.open_paths([Path(a) for a in args])
         pump(60.0, lambda: page.chain.source is not None and not page.loading)
+        if preset and page.preset != preset:         # 開新圖一律是標準（0.3.0 起），要別的從選單換
+            pump(120.0, lambda: page.chain.cached(len(page.chain.steps) - 1, "quick") is not None)
+            page._preset_action("choose:" + preset)
         want = os.environ.get("SHOT_RES", "quick")
         last = len(page.chain.steps) - 1
         pump(600.0, lambda: page.chain.cached(last, want) is not None and (want == "quick" or page._job is None))
@@ -108,12 +111,23 @@ def main() -> int:
         if sel is not None:
             page.steps_panel.select(int(sel))
             pump(60.0, lambda: page.chain.cached(int(sel), "quick") is not None and page._job is None)
-        param = os.environ.get("SHOT_PARAM")
+        param = os.environ.get("SHOT_PARAM")       # 選到的那一步改參數：k=v（多個用分號隔開；true／false、數字自動轉）
         if param and page.current_step() is not None:
-            k, v = param.split("=", 1)
-            page.current_step().params[k] = v
+            for item in param.split(";"):
+                k, v = item.split("=", 1)
+                val: object = v
+                if v.lower() in ("true", "false"):
+                    val = v.lower() == "true"
+                else:
+                    try:
+                        val = float(v)
+                    except ValueError:
+                        pass
+                page.current_step().params[k] = val
             page._build_inspector()
-            page.refresh_view()
+            page.schedule(structural=True)
+            idx = page.selected
+            pump(600.0, lambda: page.chain.cached(idx, want) is not None and page._job is None)
         view = os.environ.get("SHOT_VIEW")
         if view:
             page.view_mode.set(view)

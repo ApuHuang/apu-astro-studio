@@ -811,7 +811,7 @@ class Chain:
     def prefetch_spike_angle(self) -> threading.Thread | None:
         """開檔後在背景先量繞射芒方向（有啟用的去星步驟才量）。回傳執行緒（測試、關頁面時可以等它）。"""
         if self.source is None or not any(s.kind == "star_split" and s.enabled and s.params.get("spikes", True)
-                                          for s in self.steps):
+                                          and not s.params.get("ai", False) for s in self.steps):
             return None
         t = threading.Thread(target=self._prefetch_spike, name="studio-spike-angle", daemon=True)
         t.start()
