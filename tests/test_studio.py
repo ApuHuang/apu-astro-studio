@@ -656,6 +656,49 @@ def test_guard_colour_large_area_on_brightness_gradient_keeps_colour():
     assert float(np.abs(out - y)[:, c].max()) < 0.05 * float(core[c].min())
 
 
+def _moffat(n, cy, cx, peak, alpha=2.5, beta=2.0):
+    yy, xx = np.mgrid[:n, :n].astype(np.float32)
+    return (peak * (1 + ((yy - cy) ** 2 + (xx - cx) ** 2) / alpha ** 2) ** -beta).astype(np.float32)
+
+
+def test_guard_diffuse_restores_broad_band_off_stars():
+    # 模型在 M31 核心外圍把一條寬 80 px 的光帶當星暈扣掉（3～8%）：離星點遠、大尺度的要補回去，星點照樣拿掉
+    from apu_astro.studio.tools import ai as tai
+    n = 400
+    rng = np.random.default_rng(3)
+    yy, xx = np.mgrid[:n, :n].astype(np.float32)
+    galaxy = 20.0 + 300.0 * np.exp(-0.5 * (((yy - 120) / 60.0) ** 2 + ((xx - 200) / 120.0) ** 2))
+    stars = sum(_moffat(n, cy, cx, p) for cy, cx, p in [(300, 80, 800), (330, 300, 2000), (60, 60, 500), (250, 200, 400)])
+    band = 4.0 * np.exp(-0.5 * ((yy - 200) / 25.0) ** 2) * np.exp(-0.5 * ((xx - 200) / 90.0) ** 2)
+    truth = (galaxy + rng.normal(0, 1, (n, n))).astype(np.float32)
+    x = np.stack([truth + stars] * 3).astype(np.float32)
+    y = np.stack([truth - band] * 3).astype(np.float32)                 # 星點拿掉了，光帶也被扣
+    out = tai.guard_diffuse(x, y)
+    b = band > 3.0
+    assert float((out - truth[None])[:, b].mean()) > -1.0                 # 沒補的話 −3.5
+    for cy, cx, _p in [(330, 300, 2000), (60, 60, 500)]:                  # 星點沒有被補回
+        near = np.hypot(yy - cy, xx - cx) < 6
+        assert float((out - y)[:, near].mean()) < 0.5
+
+
+@pytest.mark.parametrize("sat", [None, 450.0])
+def test_guard_diffuse_keeps_bright_star_halo_removed(sat):
+    # 亮星的星暈拿掉的量延伸到 3 倍星核半徑以外（LBN576：等效半徑 23 px 的星 75 px 才降到 0.2σ）：不能當大尺度補回。
+    # 飽和星（平頂）也是星（M31 一顆 480σ 飽和的星以前整顆被補回）
+    from apu_astro.studio.tools import ai as tai
+    n = 300
+    rng = np.random.default_rng(4)
+    star = _moffat(n, 150, 150, 8000.0, alpha=4.0, beta=1.6)
+    if sat is not None:
+        star = np.minimum(star, sat)
+    truth = (5.0 + rng.normal(0, 1, (n, n))).astype(np.float32)
+    x = np.stack([truth + star] * 3).astype(np.float32)
+    y = np.stack([truth] * 3).astype(np.float32)
+    out = tai.guard_diffuse(x, y)
+    yy, xx = np.mgrid[:n, :n]
+    assert float(np.abs(out - y)[:, np.hypot(yy - 150, xx - 150) < 120].max()) < 0.3
+
+
 @pytest.mark.parametrize("factor", [2, 4])
 def test_star_split_ai_small_stars_are_removed(factor):
     # 快速預覽（縮小 2～4 倍）上星點只剩 1～2 px：AI 去星先放大再給模型（沒放大時實拍漏掉 27～40% 的星點像素）

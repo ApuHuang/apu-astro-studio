@@ -316,6 +316,96 @@ def guard_colour(x: np.ndarray, y: np.ndarray, check=lambda: None, removed: np.n
     return out
 
 
+DIFFUSE_OPEN = 8.0      # 大尺度：拿掉的量做 opening 的圓盤半徑（完整解析度 px），星點比這小的整顆被去掉
+DIFFUSE_SHARP = 0.25    # 星核裡原圖的尖銳度（減掉模糊 4 px 的）最大值要有拿掉的量最大值的這個比例（飽和星平頂：M31 一顆 0.42）
+DIFFUSE_BIG = 50        # 這麼大（完整解析度 px²）以上的星核另外檢查：原圖最亮的點要在這塊裡面（不是亮結構的邊）
+DIFFUSE_REACH = 3.0     # 星點的範圍：星核等效半徑的 3 倍＋DIFFUSE_ADD px（亮星拿掉的量降到 0.2σ 的距離：LBN576、IC434
+DIFFUSE_ADD = 10.0      # 等效半徑 8～23 px 的星是 25～75 px）；比 guard_dark 的範圍大，不然星暈被當成大尺度補回（ADD 4 的話 6～12 px 星暈殘留多 0.1～0.2σ）。
+                        # 代價：M31 光帶上的星範圍大，光帶只補到 −0.8σ（沒補 −3.4σ，亮度約 50σ）
+
+
+def guard_diffuse(x: np.ndarray, y: np.ndarray, check=lambda: None, removed: np.ndarray | None = None,
+                  scale: float = 1.0) -> np.ndarray:
+    """不在星點附近、大尺度地被拿掉的光補回去。模型在 M31 核心外圍（亮度急降的地方）把一條寬 80 px 的光帶當星暈扣掉
+    （3～8%，拿掉的量 5～37σ，傳統去星沒動）。
+    做法：星核（拿掉的量的頂、原圖也是尖的、大的還要原圖最亮的點在裡面）外擴（DIFFUSE_REACH 倍等效半徑＋DIFFUSE_ADD px）
+    的範圍 Z 以外，拿掉的量做 opening（半徑 DIFFUSE_OPEN，比星點大的才留下）就是要補回去的；Z 裡面用調和內插接上
+    （星點落在光帶上，星點底下的光帶也要補）。補的量不超過拿掉的量，顏色照拿掉的量（模糊 4 px）的比例。
+    在縮小 2 倍的格子上量（scale＝這個解析度一個像素是完整解析度的幾個）。"""
+    C, H, W = y.shape
+    Rm = guard_removed(x, y) if removed is None else removed
+    f = 2 if min(H, W) >= 64 else 1
+    h2, w2 = -(-H // f), -(-W // f)
+
+    def shrink(a):
+        p = np.zeros((h2 * f, w2 * f), np.float32)
+        p[:H, :W] = a
+        return p.reshape(h2, f, w2, f).mean(axis=(1, 3))
+
+    px = max(scale, 1e-3) * f                              # 格子的一格是完整解析度的幾 px
+    Rs = shrink(np.maximum(Rm, 0))
+    Ls = shrink(x.mean(axis=0))
+    # 星核＝拿掉的量超過 GUARD_CORE 的連通區（不要用「超過附近最大值的幾成」切：亮星陡的星心會跟外圈分開，
+    # 外圈那一圈不尖、被當成大尺度補回）
+    core = Rs > GUARD_CORE
+    lab, n = ndimage.label(core)
+    if n == 0:
+        return y
+    check()
+    idx = lab[core]
+    area = np.bincount(idx, minlength=n + 1).astype(np.float32)
+    S = Ls - ops.blur(Ls, max(0.5, 4 / px))
+    pkS = np.full(n + 1, -np.inf, np.float32)
+    pkR = np.zeros(n + 1, np.float32)
+    np.maximum.at(pkS, idx, S[core])
+    np.maximum.at(pkR, idx, Rs[core])
+    star = pkS >= DIFFUSE_SHARP * pkR
+    Lb = ops.blur(Ls, max(0.5, 1.5 / px))
+    big = DIFFUSE_BIG / (px * px)
+    for i, sl in enumerate(ndimage.find_objects(lab), start=1):
+        if sl is None or not star[i] or area[i] < big:
+            continue
+        rr = int(math.ceil(math.sqrt(area[i] / math.pi))) + max(1, int(round(4 / px)))
+        ys = slice(max(0, sl[0].start - rr), sl[0].stop + rr)
+        xs = slice(max(0, sl[1].start - rr), sl[1].stop + rr)
+        if Lb[ys, xs].max() > Lb[ys, xs][lab[ys, xs] == i].max() + 1.0:
+            star[i] = False
+    star[0] = False
+    keep = star[lab]
+    if keep.any():
+        lab2, n2 = ndimage.label(keep)
+        area2 = np.bincount(lab2[keep], minlength=n2 + 1).astype(np.float32)
+        reach = np.sqrt(area2 / math.pi) * DIFFUSE_REACH + DIFFUSE_ADD / px
+        reach[0] = 0
+        dist, (iy, ix) = ndimage.distance_transform_edt(~keep, return_indices=True)
+        Z = dist <= reach[lab2[iy, ix]]
+        del dist, iy, ix
+    else:
+        Z = np.zeros_like(core)
+    check()
+    r = max(1, int(round(DIFFUSE_OPEN / px)))
+    yy, xx = np.mgrid[-r:r + 1, -r:r + 1]
+    op = ndimage.grey_opening(Rs, footprint=yy * yy + xx * xx <= r * r).astype(np.float32)
+    if Z.any():
+        op = backend.harmonic_fill(np.where(Z, 0, op).astype(np.float32)[None], Z)[0]
+    if not (op > 0.05).any():
+        return y
+    D = np.kron(op, np.ones((f, f), np.float32))[:H, :W]
+    if f > 1:
+        D = ops.blur(D, f / 2)
+    D = np.clip(D, 0, np.maximum(Rm, 0))
+    check()
+    # 顏色：照拿掉的量（模糊 4 px）各色版的比例
+    Rc = np.stack([ops.blur((x[c] - y[c]).astype(np.float32), 4.0) for c in range(C)])
+    Rcm = Rc.mean(axis=0)
+    ok = Rcm > 0.05
+    out = y.copy()
+    for c in range(C):
+        ratio = np.where(ok, np.clip(Rc[c] / np.where(ok, Rcm, 1), 0, 3), 1).astype(np.float32)
+        out[c] += D * ratio
+    return out
+
+
 def starless_zoom(fwhm: float | None, most: int = 4) -> int:
     """星點這麼小（這個解析度的 FWHM，px，不含像素本身的寬度）要先放大幾倍再給模型：放大後要有 2.2 px 左右。
     訓練的星大多 1.3～6 px，太小的漏很多（縮小 4 倍直接跑：LBN576、IC434、M31 漏掉 27～40% 的星點像素；
@@ -335,7 +425,7 @@ def starless_planes(planes: np.ndarray, units: list[tuple[float, float]], ctx: C
     不縮小），DirectML 每種輸入大小要編譯一次，大小一樣只編譯一次。影像比窗小就整張（邊長補到 32 的倍數）。
     zoom（starless_zoom）：先放大 zoom 倍再給模型、縮回來（_zoom_back）；局部背景的格子也縮小 zoom 倍（＝放大後的 32 px）。
     放大後不大（ZOOM_WHOLE_MAX）整張放大一次再分塊，不然每個窗各自放大。
-    guard：模型的結果再過兩道保護（guard_dark 亮星挖過頭補回、guard_colour 星點範圍的低頻色彩用周圍的）。"""
+    guard：模型的結果再過三道保護（guard_diffuse 離星點遠、大尺度被拿掉的光補回，guard_dark 亮星挖過頭補回、guard_colour 星點範圍的低頻色彩用周圍的）。"""
     C, h, w = planes.shape
     zoom = int(zoom) if int(zoom) in STARLESS_ZOOMS else 1
     x = np.stack([(p - s) / g for p, (s, g) in zip(planes, units)]).astype(np.float32)
@@ -357,6 +447,8 @@ def starless_planes(planes: np.ndarray, units: list[tuple[float, float]], ctx: C
         # 在加回局部背景之後比：局部背景在亮星上還是被抬高一點（0.1～0.2σ），扣掉它再比的話星心會補得比外圈亮
         x += bg
         check = ctx.check if ctx is not None else (lambda: None)
+        removed = guard_removed(x, y)
+        y = guard_diffuse(x, y, check, removed, ctx.scale if ctx is not None else 1.0)
         removed = guard_removed(x, y)
         y = guard_dark(x, y, check, removed)
         if C == 3:
