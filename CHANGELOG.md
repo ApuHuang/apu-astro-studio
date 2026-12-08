@@ -5,7 +5,7 @@
 
 ## 0.4.0
 
-內含組件：APU Pick 0.9.0、APU Photons 0.5.0、APU Processing 0.2.4。預設流程的出圖跟 0.3.1 一樣（AI 去星預設關）。
+挑片、疊圖組件：APU Pick 0.9.0、APU Photons 0.5.0。預設流程的出圖跟 0.3.1 一樣（AI 去星預設關）。
 
 ### 後製：AI 去星（實驗，預設關）
 - 去星步驟加「用 AI 去星（實驗）」：U-Net 模型（assets/starless.onnx，26.5 MB），訓練答案是傳統去星做出來的真實背景＋合成星點，

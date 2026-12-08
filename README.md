@@ -2,9 +2,8 @@
 
 挑片 → 疊圖 → 後製，一套做完的天文攝影軟體（Windows、macOS）。
 
-[APU Pick](https://github.com/ApuHuang/apu-pick)（挑片）、[APU Photons](https://github.com/ApuHuang/apu-photons)（疊圖）、
-[APU Processing](https://github.com/ApuHuang/apu-processing)（後製）的整合版：挑片、疊圖直接用這兩套的核心，
-後製是新的「**後製工作室**」，每一步都能回頭改。給買不起付費軟體、插件的人：免費、順手、預設就好看。
+挑片、疊圖用 [APU Pick](https://github.com/ApuHuang/apu-pick)、[APU Photons](https://github.com/ApuHuang/apu-photons) 的核心；
+後製是自己的「**後製工作室**」，每一步都能回頭改，只借用 [APU Processing](https://github.com/ApuHuang/apu-processing) 的部分演算法。給買不起付費軟體、插件的人：免費、順手、預設就好看。
 
 ## 特色
 
