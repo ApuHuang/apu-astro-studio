@@ -474,6 +474,241 @@ def _star_split(img: np.ndarray, scale: float):
     return tool.run(state, tool.defaults(), "main", None, ctx), ctx
 
 
+@pytest.mark.parametrize("nebula", [0.0, 0.001])
+def test_star_split_ai_removes_stars_and_keeps_background(nebula):
+    # AI 去星（有模型檔時）：星的位置跟真正的背景差不到 1σ（跟傳統版同一個標準），沒有星的地方完全不動（< 0.1σ），
+    # 星點層＋無星圖＝原圖
+    from apu_astro.studio.tools import ai as tai
+    if not tai.available_starless():
+        pytest.skip("沒有 AI 去星模型")
+    from apu_astro.studio.tools import State
+    rng = np.random.default_rng(5)
+    h, w = 400, 400
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    noise = 0.0005
+    bg = 0.02 + nebula * np.sin(xx / 20.0) * np.cos(yy / 27.0)
+    img = bg + rng.normal(0, noise, (h, w)).astype(np.float32)
+    truth = img.copy()
+    pos = []
+    for _ in range(160):
+        cy, cx = rng.uniform(20, h - 20), rng.uniform(20, w - 20)
+        f = noise * 10 ** rng.uniform(np.log10(8), np.log10(1500))
+        img += f * (1 + ((yy - cy) ** 2 + (xx - cx) ** 2) / 2.2 ** 2) ** -2.5
+        pos.append((cy, cx, f))
+    planes = np.stack([img] * 3).astype(np.float32)
+    tool = get("star_split")
+    out = tool.run(State(layers={"main": planes}, phase={"main": "linear"}), tool.defaults() | {"ai": True},
+                   "main", None, Ctx(1.0))
+    sl = out.layers["starless"].mean(axis=0)
+    res = np.array([float((sl - truth)[np.hypot(yy - cy, xx - cx) < 8].mean()) / noise
+                    for cy, cx, f in pos if f >= 20 * noise])
+    assert np.mean(np.abs(res) > 1) <= 0.1
+    far = np.ones((h, w), bool)
+    for cy, cx, _f in pos:
+        far &= np.hypot(yy - cy, xx - cx) > 20
+    assert float(np.abs(sl - img.astype(np.float32))[far].mean()) < 0.1 * noise
+
+
+def test_star_split_ai_falls_back_without_model(monkeypatch):
+    # 「用 AI 去星」打開但沒有模型檔：照傳統方法做，並且告訴使用者
+    from apu_astro.studio.tools import State
+    from apu_astro.studio.tools import ai as tai
+    monkeypatch.setattr(tai, "available_starless", lambda: False)
+    tool = get("star_split")
+    img = _star_field(h=240, w=320, seed=4)
+    state = State(layers={"main": img}, phase={"main": "linear"})
+    out = tool.run(state, tool.defaults() | {"ai": True}, "main", None, Ctx(1.0))
+    ref = tool.run(state, tool.defaults(), "main", None, Ctx(1.0))
+    assert any("AI" in str(w) for w in out.warnings)
+    assert np.array_equal(out.layers["starless"], ref.layers["starless"])
+
+
+def _moffat_field(fwhm: float, n: int = 150, size: int = 800, seed: int = 7) -> tuple[np.ndarray, list]:
+    """σ＝1 的白噪聲上放 n 顆 Moffat（β 2.5）星，峰值 20～500σ，彼此至少隔 20 px。"""
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+    beta = 2.5
+    a = fwhm / (2 * np.sqrt(2 ** (1 / beta) - 1))
+    img = rng.normal(0, 1, (size, size)).astype(np.float32)
+    pts: list = []
+    while len(pts) < n:
+        cy, cx = rng.uniform(15, size - 15, 2)
+        if all((cy - py) ** 2 + (cx - px) ** 2 > 400 for py, px, _f in pts):
+            pts.append((cy, cx, float(10 ** rng.uniform(np.log10(20), np.log10(500)))))
+    for cy, cx, f in pts:
+        img += f * (1 + ((yy - cy) ** 2 + (xx - cx) ** 2) / a ** 2) ** -beta
+    return img, pts
+
+
+def test_star_fwhm_measures_moffat_stars():
+    # AI 去星決定要不要先放大用的星點大小：完整解析度量得準；縮小 2 倍量的換算回完整解析度也差不多（扣掉像素本身的寬度）
+    from apu_astro.studio.tools import ai as tai
+    from apu_astro.studio.tools import stars as ts
+    for fwhm in (3.0, 4.0):
+        img, _ = _moffat_field(fwhm)
+        assert abs(ts.star_fwhm(img) - fwhm) < 0.12 * fwhm
+        assert abs(ts.starless_fwhm(img[None], 1.0) - fwhm) < 0.12 * fwhm
+        assert abs(ts.starless_fwhm(tai._block_mean(img, 2)[None], 2.0) - fwhm) < 0.15 * fwhm
+    assert ts.star_fwhm(np.random.default_rng(1).normal(0, 1, (300, 300)).astype(np.float32)) is None
+
+
+def test_starless_zoom_rule():
+    # 星點小於 2.2 px 先放大 2 倍、小於 1.1 px 放大 4 倍；縮小過的層（快速、互動）最多 2 倍
+    from apu_astro.studio.tools import ai as tai
+    assert tai.starless_zoom(None) == 1
+    assert tai.starless_zoom(3.0) == 1
+    assert tai.starless_zoom(2.0) == 2
+    assert tai.starless_zoom(1.0) == 4
+    assert tai.starless_zoom(1.0, 2) == 2
+    assert tai.starless_zoom(0.4, 2) == 2
+
+
+def test_zoom_back_keeps_background_and_follows_blurred_stars():
+    # 放大給模型再縮回：模型沒動的地方原封不動（噪聲不會被抹平）；模型把放大後的星整顆拿掉時，星點的地方
+    # 拿到的是放大再縮回（模糊一次）的背景，不會留下比模糊過更尖的星心
+    from apu_astro.studio.tools import ai as tai
+    rng = np.random.default_rng(2)
+    x = rng.normal(0, 1, (3, 64, 64)).astype(np.float32)
+    for f in (2, 4):
+        up = tai._zoom_up(x, f)
+        assert up.shape == (3, 64 * f, 64 * f)
+        assert np.allclose(tai._zoom_back(x, up, up, f), x, atol=1e-5)
+    star = np.zeros((3, 64, 64), np.float32)
+    star[:, 32, 32] = 400.0
+    star[:, 31:34, 31:34] += 60.0
+    up = tai._zoom_up(x + star, 2)
+    starless_up = tai._zoom_up(x, 2)                         # 模型完美的話拿掉的就是放大後的星
+    out = tai._zoom_back(x + star, up, starless_up, 2)
+    assert np.allclose(out[:, 32, 32], tai._shrink(starless_up, 2)[:, 32, 32], atol=1e-3)
+    assert np.abs(out - x)[:, 28:37, 28:37].max() < 3.0          # 只剩噪聲的差（模糊與否），沒有星光（星心 400）
+    far = np.ones((64, 64), bool)
+    far[24:41, 24:41] = False
+    assert np.allclose(out[:, far], x[:, far], atol=1e-4)
+
+
+def _bright_star(size: int = 160, peak: float = 3000.0, fwhm: float = 3.5) -> np.ndarray:
+    yy, xx = np.mgrid[:size, :size].astype(np.float32)
+    a = fwhm / (2 * np.sqrt(2 ** (1 / 3.0) - 1))
+    r2 = (yy - size / 2) ** 2 + (xx - size / 2) ** 2
+    return (peak * (1 + r2 / (a * a)) ** -3.0).astype(np.float32)
+
+
+def test_guard_dark_fills_over_subtracted_bright_star():
+    # 亮星挖過頭（模型輸出中間一個暗洞）補回外圈的水準；本來就對的不動；暗星不管
+    from apu_astro.studio.tools import ai as tai
+    rng = np.random.default_rng(5)
+    n = 160
+    yy, xx = np.mgrid[:n, :n].astype(np.float32)
+    r = np.hypot(yy - n / 2, xx - n / 2)
+    bg = 5.0 + 0.02 * xx                                            # 星雲：有梯度
+    noise = rng.normal(0, 1, (3, n, n)).astype(np.float32)
+    x = bg[None] + _bright_star(n)[None] + noise
+    good = bg[None] + noise
+    hole = good - 2.5 * np.exp(-0.5 * (r / 6.0) ** 2)[None]        # 中間暗 2.5σ
+    fixed = tai.guard_dark(x, hole)
+    centre = r < 4
+    assert abs(float((fixed - good)[:, centre].mean())) < 0.3
+    assert float((hole - good)[:, centre].mean()) < -2.0
+    assert np.abs(fixed - hole)[:, r > 40].max() == 0               # 管的範圍外不動
+    same = tai.guard_dark(x, good)
+    assert abs(float((same - good)[:, r < 20].mean())) < 0.1        # 沒挖過頭：只差噪聲那一點
+    faint = bg[None] + _bright_star(n, peak=60.0)[None] + noise     # 暗星（拿掉的量 < GUARD_BRIGHT）
+    assert np.array_equal(tai.guard_dark(faint, hole), hole)
+
+
+def test_guard_colour_removes_tinted_residual_keeps_luminance():
+    # 星點範圍裡的色偏（R 多扣、B 少扣）改成周圍的顏色；亮度（三色平均）、範圍外不動
+    from apu_astro.studio.tools import ai as tai
+    rng = np.random.default_rng(6)
+    n = 120
+    yy, xx = np.mgrid[:n, :n].astype(np.float32)
+    r = np.hypot(yy - n / 2, xx - n / 2)
+    tint = np.array([3.0, 2.0, 1.0], np.float32)[:, None, None]   # 背景本身的顏色
+    noise = rng.normal(0, 1, (3, n, n)).astype(np.float32)
+    good = tint + noise
+    x = good + _bright_star(n, peak=500.0)[None]
+    blob = np.exp(-0.5 * (r / 3.0) ** 2)
+    y = good + np.stack([-2.0 * blob, 0 * blob, 2.0 * blob])
+    out = tai.guard_colour(x, y)
+    c = r < 3
+    before = float(np.abs((y - good)[0, c] - (y - good)[2, c]).mean())
+    after = float(np.abs((out - good)[0, c] - (out - good)[2, c]).mean())
+    assert before > 3.0 and after < 1.0                            # 剩的是比 COLOUR_BLUR 細的部分
+    assert np.allclose(out.mean(axis=0), y.mean(axis=0), atol=1e-4)
+    assert np.array_equal(out[:, r > 30], y[:, r > 30])
+    mono = tai.guard_colour(x[:1], y[:1])
+    assert np.array_equal(mono, y[:1])
+
+
+def test_guard_colour_large_area_on_brightness_gradient_keeps_colour():
+    # 模型拿掉一大片（星系核心）：範圍大、亮度從邊到中間差很多、顏色（比例）一樣 → 不能改顏色
+    # （以前內插 σ 單位的色差，M31 核心變黃：藍 −6σ）
+    from apu_astro.studio.tools import ai as tai
+    n = 300
+    yy, xx = np.mgrid[:n, :n].astype(np.float32)
+    r = np.hypot(yy - n / 2, xx - n / 2)
+    core = 20.0 + 400.0 * np.exp(-0.5 * (r / 50.0) ** 2)
+    ratio = np.array([1.2, 1.0, 0.7], np.float32)[:, None, None]
+    y = (core[None] * ratio).astype(np.float32)
+    x = y + 3.0 * np.exp(-0.5 * (r / 90.0) ** 2)[None]               # 拿掉的量 > COLOUR_FOOT，範圍半徑一百多 px
+    out = tai.guard_colour(x, y)
+    c = r < 40
+    assert float(np.abs(out - y)[:, c].max()) < 0.05 * float(core[c].min())
+
+
+@pytest.mark.parametrize("factor", [2, 4])
+def test_star_split_ai_small_stars_are_removed(factor):
+    # 快速預覽（縮小 2～4 倍）上星點只剩 1～2 px：AI 去星先放大再給模型（沒放大時實拍漏掉 27～40% 的星點像素）
+    from apu_astro.studio.tools import ai as tai
+    from apu_astro.studio.tools import State
+    if not tai.available_starless():
+        pytest.skip("沒有 AI 去星模型")
+    img, pts = _moffat_field(3.5, n=120)
+    truth = np.random.default_rng(7).normal(0, 1, img.shape).astype(np.float32)
+    small = tai._block_mean(img, factor)
+    sig = float(np.std(tai._block_mean(truth, factor)))
+    planes = np.stack([small] * 3).astype(np.float32) * 0.0005 + 0.02
+    tool = get("star_split")
+    ctx = Ctx(float(factor))
+    out = tool.run(State(layers={"main": planes}, phase={"main": "linear"}), tool.defaults() | {"ai": True},
+                   "main", None, ctx)
+    assert ctx.view["starless_zoom"] == 2
+    sl = (out.layers["starless"].mean(axis=0) - 0.02) / 0.0005
+    ref = tai._block_mean(truth, factor)
+    yy, xx = np.mgrid[0:sl.shape[0], 0:sl.shape[1]]
+    res = np.array([float((sl - ref)[np.hypot(yy - cy / factor, xx - cx / factor) < 6 / factor + 1].mean()) / sig
+                    for cy, cx, f in pts if f >= 40])
+    assert np.mean(np.abs(res) > 1.5) <= 0.15
+
+
+def test_local_background_follows_smooth_sky_and_ignores_stars():
+    # AI 去星的輸入先扣掉局部背景（訓練跟推論同一個函式）：跟著梯度與大尺度起伏走，星點與亮星的星暈不會把它撐高
+    # （撐高多少跟星落在格子的哪裡有關，模型猜不到 → 亮星的位置挖成暗圓盤）
+    from apu_astro.studio.skybg import local_background
+    rng = np.random.default_rng(3)
+    h, w = 500, 700
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    sky = 30 * xx / w + 5 * np.sin(yy / 200.0)
+    img = sky + rng.normal(0, 1, (h, w)).astype(np.float32)
+    for _ in range(300):
+        cy, cx = rng.uniform(0, h), rng.uniform(0, w)
+        img += 10 ** rng.uniform(1, 3) * (1 + ((yy - cy) ** 2 + (xx - cx) ** 2) / 2.0 ** 2) ** -2.5
+    bg = local_background(np.stack([img, img * 0.5]).astype(np.float32))
+    assert bg.shape == (2, h, w) and bg.dtype == np.float32
+    err = (bg[0] - sky)[40:-40, 40:-40]
+    assert abs(float(np.median(err))) < 0.2
+    assert float(np.percentile(np.abs(err), 95)) < 0.8
+    assert np.allclose(bg[1], bg[0] * 0.5, atol=1e-4)
+    # 很亮、星暈很大的星（Moffat β 1.7，30 px 處 4σ、60 px 處 0.4σ，像 LBN576 最亮的星）放在格子的不同位置：
+    # 抬高得少、而且跟位置幾乎無關（舊的 3×3 中位數：抬高 2.0～2.3σ）
+    raise_ = []
+    for oy, ox in ((250, 350), (266, 366), (258, 342)):
+        star = 18000 * (1 + ((yy - oy) ** 2 + (xx - ox) ** 2) / 2.5 ** 2) ** -1.7
+        b = local_background((img + star)[None].astype(np.float32))[0]
+        raise_.append(float(b[oy, ox] - bg[0][oy, ox]))
+    assert max(raise_) < 0.8 and max(raise_) - min(raise_) < 0.2
+
+
 @pytest.mark.parametrize("scale", [1.0, 4.0])
 def test_star_split_at_quick_resolution_keeps_most_of_the_sky(scale):
     # 快速預覽（一個像素＝完整尺寸 4 px）：曾經外擴次數算成 0（scipy 的 0 次＝擴到填滿）整張被當成星，

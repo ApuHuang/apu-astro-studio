@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import math
 import warnings
 from dataclasses import dataclass
 
@@ -14,7 +15,7 @@ import numpy as np
 from apu_processing import api as papi
 from scipy import ndimage
 
-from .. import backend, ops
+from .. import backend, ops, psf
 from . import T, Ctx, State, Tool, choice, register, slider, toggle
 
 
@@ -339,6 +340,55 @@ def halo_spike_mask(L: np.ndarray, stars, scale: float, noise_boost: float = 1.0
                 ok = (ys >= 0) & (ys < h) & (xs >= 0) & (xs < w)
                 mask[ys[ok], xs[ok]] = True
     return (mask if mask.any() else None), angle, halos
+
+
+FWHM_CROP = 2048     # 量星點大小只看中間這麼大一塊（找星要時間）
+
+
+def star_fwhm(L: np.ndarray, n_max: int = 300) -> float | None:
+    """星點的 FWHM（px，這個解析度、含像素本身的寬度）：10σ 以上、孤立（10 px 內沒有別的星）、亮度在中間那段
+    （p10～p80，避開飽和）的星，自適應高斯窗二階矩（psf._moments）的中位數。少於 5 顆量得到的回傳 None。
+    約 1 秒（2048×2048）。像素積分的關係，小於 1 px 的星量起來也有 1.3～1.5 px（見 starless_fwhm）。"""
+    from scipy.spatial import cKDTree
+    h, w = L.shape
+    if h > FWHM_CROP or w > FWHM_CROP:
+        y0, x0 = max(0, (h - FWHM_CROP) // 2), max(0, (w - FWHM_CROP) // 2)
+        L = L[y0:y0 + FWHM_CROP, x0:x0 + FWHM_CROP]
+        h, w = L.shape
+    st = detect_stars(L, 10.0)
+    ys, xs = np.asarray(st.y, np.float64), np.asarray(st.x, np.float64)
+    if len(ys) < 5:
+        return None
+    pts = np.column_stack([ys, xs])
+    near, _ = cKDTree(pts).query(pts, k=2)
+    iy, ix = np.round(ys).astype(np.int64), np.round(xs).astype(np.int64)
+    r = 5
+    ok = (near[:, 1] > 10) & (iy >= r) & (ix >= r) & (iy < h - r) & (ix < w - r)
+    if ok.sum() < 5:
+        return None
+    pk = L[np.clip(iy, 0, h - 1), np.clip(ix, 0, w - 1)]
+    lo, hi = np.percentile(pk[ok], [10, 80])
+    idx = np.flatnonzero(ok & (pk >= lo) & (pk <= hi))
+    idx = idx[np.argsort(-pk[idx])][:n_max]
+    fw = []
+    for i in idx:
+        cut = L[iy[i] - r:iy[i] + r + 1, ix[i] - r:ix[i] + r + 1].astype(np.float64)
+        ring = np.concatenate([cut[0], cut[-1], cut[:, 0], cut[:, -1]])
+        with np.errstate(all="ignore"):
+            c = psf._moments(cut - np.median(ring), 1.0)
+            v = 2.3548 * float(np.linalg.det(c)) ** 0.25 if c is not None and np.isfinite(c).all() else math.nan
+        if math.isfinite(v):          # 光全在一兩個像素上（縮很小的星）矩會是奇異的
+            fw.append(v)
+    return float(np.median(fw)) if len(fw) >= 5 else None
+
+
+def starless_fwhm(img: np.ndarray, scale: float) -> float | None:
+    """AI 去星決定要不要先放大用的星點大小：換算成完整解析度的 px（扣掉像素本身約 1 px 的寬度再乘倍率，
+    快速預覽量的跟完整解析度量的才對得起來：LBN576 完整 4.0、縮小 4 倍量 1.46 → 4.2）。"""
+    m = star_fwhm(np.asarray(img, np.float32).mean(axis=0))
+    if m is None:
+        return None
+    return math.sqrt(max(m * m - 1.0, 0.25)) * scale
 
 
 def detect_stars(L: np.ndarray, threshold: float):
@@ -1150,6 +1200,11 @@ def transfer_split(old_input: np.ndarray, starless: np.ndarray, stars: np.ndarra
             np.maximum(stars + (D - filled), 0).astype(np.float32))
 
 
+def _traditional(p: dict) -> bool:
+    """只有傳統方法用得到的選項（AI 去星開著時不顯示）。"""
+    return not p.get("ai", False)
+
+
 class StarSplit(Tool):
     kind = "star_split"
     title = T("去星", "Star Removal")
@@ -1163,16 +1218,24 @@ class StarSplit(Tool):
     auto_layer = "main"
 
     def defaults(self) -> dict:
-        return {"threshold": 5.0, "grow": 2.0, "texture": True, "spikes": True, "fringes": True, "ai_fill": True}
+        return {"threshold": 5.0, "grow": 2.0, "texture": True, "spikes": True, "fringes": True, "ai_fill": True,
+                "ai": False}
 
     def controls(self) -> list[dict]:
         return [
-            slider("threshold", T("偵測門檻", "Detection threshold"), 2, 12, 0.5, "{:.1f} σ",
+            toggle("ai", T("用 AI 去星（實驗）", "AI star removal (experimental)"),
+                   help=T("用 AI 模型分出星點（在真實背景上放合成星點訓練的）。亮星的星暈、繞射芒、密集星場通常比傳統方法乾淨；"
+                          "縮小的預覽上很小的星可能留一點，完整解析度算完就換掉。沒有模型時自動用傳統方法。",
+                          "Separates the stars with an AI model (trained with synthetic stars on real backgrounds). Halos, "
+                          "spikes and dense star fields usually come out cleaner than the traditional method; on the reduced "
+                          "preview some very small stars may remain until the full-resolution result replaces it. Falls back "
+                          "to the traditional method when the model is missing.")),
+            slider("threshold", T("偵測門檻", "Detection threshold"), 2, 12, 0.5, "{:.1f} σ", show=_traditional,
                    help=T("數字小會抓到更暗的星，但也可能把星雲的亮點當成星。", "Lower finds fainter stars but may catch "
                                                                     "nebula knots.")),
-            slider("grow", T("範圍外擴", "Grow"), 0, 12, 0.5, "{:.1f} px",
+            slider("grow", T("範圍外擴", "Grow"), 0, 12, 0.5, "{:.1f} px", show=_traditional,
                    help=T("無星圖上留下星暈的話調大。", "Increase if halos remain on the starless image.")),
-            toggle("ai_fill", T("用 AI 補星點的洞", "Fill star holes with AI"),
+            toggle("ai_fill", T("用 AI 補星點的洞", "Fill star holes with AI"), show=_traditional,
                    help=T("用周圍的樣子補（延續星雲的紋路、亮暗）；關掉的話用平滑的內插。沒有 AI 模型時自動用內插。",
                           "Continues the surrounding nebula structure into the holes; off uses smooth interpolation. "
                           "Falls back to interpolation when the AI model is missing.")),
@@ -1183,7 +1246,7 @@ class StarSplit(Tool):
                           "When the colour channels' stars differ in size or position (chromatic aberration, "
                           "atmospheric dispersion), bright stars get red/cyan fringes; this evens out each star's "
                           "colour while keeping it.")),
-            toggle("spikes", T("一起去掉星暈和繞射芒", "Remove halos and spikes"),
+            toggle("spikes", T("一起去掉星暈和繞射芒", "Remove halos and spikes"), show=_traditional,
                    help=T("每顆亮星量出星暈的大小和繞射芒的長度，一起補掉（折射鏡沒有繞射芒時自動略過）。",
                           "Measures each bright star's halo and diffraction spikes and removes them too (spikes "
                           "are skipped automatically when there are none).")),
@@ -1196,6 +1259,12 @@ class StarSplit(Tool):
             return out
         ctx.layer = "main"
         img = ops.planes(state.layers["main"])
+        if params.get("ai", False):
+            from . import ai as tai
+            if tai.available_starless():
+                return self._run_ai(state, out, img, params, ctx)
+            out.warnings.append(T("AI 去星的模型還沒安裝，改用傳統方法", "The AI star removal model isn't installed; "
+                                                              "used the traditional method"))
         L = img.mean(axis=0)
         stars = detect_stars(L, float(params.get("threshold", 5.0)))
         stars = recenter_stars(L, stars, ctx.scale)
@@ -1297,6 +1366,73 @@ class StarSplit(Tool):
         out.notes = {"starless": dict(main_notes), "stars": dict(main_notes)}
         ctx.view["stars_found"] = len(stars.y)
         return out
+
+    def _run_ai(self, state: State, out: State, img: np.ndarray, params: dict, ctx: Ctx) -> State:
+        """AI 去星（ai.starless_planes）。天空：完整解析度量過就用它的（預覽區、快速層跟出圖同一個值），
+        噪聲：這個解析度自己量（模型吃的是這個解析度的噪聲單位）。星點層＝原圖 − 無星圖，淡的部分跟傳統版一樣處理。
+        模型在亮星星核裡輸出平滑的期望值（看不到底下的噪聲）：那裡補上這張圖自己的噪聲紋理（match_texture），
+        只補「比該有的噪聲少」的部分（見 ai_texture_weight）。"""
+        from . import ai as tai
+        units = []
+        for c in range(img.shape[0]):
+            sky, sig = tai.sky_sigma(img[c], dist=1)
+            full_sky = ctx.peek(("starless_sky", ctx.layer, c)) if ctx.stats_read else None
+            if full_sky is not None:
+                sky = full_sky
+            elif ctx.ref is not None:
+                whole = ctx.whole(img)
+                sky = ctx.stat(("starless_sky_whole", ctx.layer, c), lambda c=c: float(np.median(whole[c][::2, ::2])))
+            else:
+                ctx.put(("starless_sky", ctx.layer, c), sky)
+            units.append((sky, sig))
+        # 星點太小（快速預覽、互動層、欠取樣的廣角）先放大再給模型；大小換算成完整解析度存起來，完整解析度量過就用它的
+        # （預覽區量自己那一塊：完整解析度的像素，比整張的縮圖準）。縮小過的層最多放大 2 倍（4 倍比完整解析度還慢；
+        # 完整解析度算完預覽就換成它的結果）
+        fw = ctx.stat(("starless_fwhm", ctx.layer), lambda: starless_fwhm(img, ctx.scale))
+        zoom = tai.starless_zoom(None if fw is None else fw / ctx.scale, 4 if ctx.scale < 1.5 else 2)
+        ctx.view["starless_zoom"] = zoom
+        starless = tai.starless_planes(img, units, ctx, zoom=zoom)
+        ctx.check()
+        resid = img - starless
+        nL = ops.pixel_noise(img.mean(axis=0))
+        removed = resid.mean(axis=0) > 3.0 * nL
+        holes = ndimage.binary_dilation(removed, iterations=1) if removed.any() else removed
+        if params.get("texture", True) and holes.any():
+            wt = ai_texture_weight(img, starless, holes, ctx.scale)
+            textured = match_texture(img, holes, starless, ctx.scale)
+            starless = starless + (textured - starless) * wt[None]
+        ctx.view["holes"] = holes
+        layers = []
+        for c in range(img.shape[0]):
+            n = ops.pixel_noise(img[c])
+            rc = (img[c] - starless[c]).astype(np.float32)
+            rb = ops.blur(rc, 1.2 / ctx.scale)
+            sharp = ops.smoothstep(3.0 * n, 12.0 * n, rb)
+            r = np.maximum(rc * sharp + rb * (1.0 - sharp), 0)
+            layers.append(r * r / (r + n + 1e-12))
+        stars_layer = np.stack(layers).astype(np.float32)
+        if img.shape[0] >= 3 and params.get("fringes", True):
+            stars_layer = smooth_star_colour(stars_layer, 2.0 / ctx.scale)
+        out.layers = {"starless": starless.astype(np.float32), "stars": stars_layer}
+        ph = state.phase.get("main", "linear")
+        out.phase = {"starless": ph, "stars": ph}
+        main_notes = state.notes.get("main", {})
+        out.notes = {"starless": dict(main_notes), "stars": dict(main_notes)}
+        ctx.view["stars_found"] = int(ndimage.label(removed)[1]) if removed.any() else 0
+        return out
+
+
+def ai_texture_weight(img: np.ndarray, starless: np.ndarray, holes: np.ndarray, scale: float) -> np.ndarray:
+    """AI 無星圖在 holes 裡缺多少噪聲（0～1，紋理乘上這個再加）：局部的細起伏（1 px 高通的方差，模糊 2 px）跟同樣亮度、
+    沒有星的地方比。模型在暗的星上照樣保留原本的噪聲（＝無星圖＝原圖 − 星光），那裡不能再加；亮星星核裡輸出平滑的期望值，全補。"""
+    px = 1.0 / max(scale, 1e-6)
+    L = starless.mean(axis=0).astype(np.float32)
+    hp = L - ops.blur(L, px)
+    var = ops.blur(hp * hp, 2.0 * px)
+    out_side = ~ndimage.binary_dilation(holes, iterations=max(1, int(round(3 * px))))
+    ref = float(np.median(var[out_side])) if out_side.any() else float(np.median(var))
+    have = np.clip(var / max(ref, 1e-30), 0, 1)
+    return np.where(holes, np.sqrt(1.0 - have), 0.0).astype(np.float32)
 
 
 register(StarSplit())
