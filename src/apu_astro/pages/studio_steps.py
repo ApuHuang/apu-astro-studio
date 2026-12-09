@@ -191,6 +191,7 @@ class StepPanel(QFrame):
     selected = Signal(int)            # -1＝來源
     stage_selected = Signal(int)      # 簡易顯示：點了第幾個階段
     structure_changed = Signal()      # 新增、刪除、移動、停用
+    expanded_changed = Signal(object)  # 簡易顯示展開的階段（set[int]）：頁面那份要跟著改，不然下次重建清單又摺回去
     preset_action = Signal(str)       # "choose:<預設集>"、"save"、"delete:<名稱>"
 
     def __init__(self) -> None:
@@ -457,6 +458,7 @@ class StepPanel(QFrame):
 
     def _toggle_expand(self, k: int) -> None:
         self.expanded ^= {k}
+        self.expanded_changed.emit(set(self.expanded))
         sel = self.current()
         self.set_steps(self.steps, self.source_title, self.source_sub, sel, self.warn, stage=self.stage)
 

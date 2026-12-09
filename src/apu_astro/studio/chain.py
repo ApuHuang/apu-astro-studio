@@ -362,13 +362,19 @@ class Chain:
 
     # ---------- 預覽區
 
+    def clamp_region(self, box: tuple) -> tuple[int, int, int, int]:
+        """預覽區的框取整、夾在影像內、最大 REGION_MAX（set_region 存的就是這個）。"""
+        if self.source is None:
+            return tuple(int(round(v)) for v in box)
+        H, W = self.source.image.shape[-2:]
+        y0, x0, y1, x1 = (int(round(v)) for v in box)
+        y0, x0 = max(0, min(H - 16, y0)), max(0, min(W - 16, x0))
+        y1, x1 = max(y0 + 16, min(H, y1, y0 + REGION_MAX)), max(x0 + 16, min(W, x1, x0 + REGION_MAX))
+        return (y0, x0, y1, x1)
+
     def set_region(self, box: tuple[int, int, int, int] | None) -> None:
         if box is not None and self.source is not None:
-            H, W = self.source.image.shape[-2:]
-            y0, x0, y1, x1 = (int(round(v)) for v in box)
-            y0, x0 = max(0, min(H - 16, y0)), max(0, min(W - 16, x0))
-            y1, x1 = max(y0 + 16, min(H, y1, y0 + REGION_MAX)), max(x0 + 16, min(W, x1, x0 + REGION_MAX))
-            box = (y0, x0, y1, x1)
+            box = self.clamp_region(box)
         with self._lock:
             self.region = box
             for key in [k for k in self._source_states if k.startswith("region:")]:

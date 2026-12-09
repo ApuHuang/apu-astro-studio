@@ -8,7 +8,9 @@
 from __future__ import annotations
 
 import math
+import threading
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
@@ -1075,7 +1077,22 @@ def _noise_curve(level: np.ndarray, noise: np.ndarray):
     return lambda v: np.maximum(np.interp(v, lv, nz), 1e-12).astype(np.float32)
 
 
-def match_texture(base: np.ndarray, mask: np.ndarray, filled: np.ndarray, scale: float, seed: int = 12345) -> np.ndarray:
+def texture_prep(base: np.ndarray, mask: np.ndarray, scale: float) -> tuple:
+    """match_texture 裡不用補好的背景就能算的部分（高通的紋理、可以搬的地方、洞邊漸入）：去星時跟補洞同時算。"""
+    px = 1.0 / max(scale, 1e-6)
+    s = TEXTURE_SCALE * px
+    D = base - _masked_blur(base, ~mask, s)
+    src_ok = ~ndimage.binary_dilation(mask, iterations=max(1, int(round(2 * px))))
+    if px > 0.5:
+        inner1 = ndimage.binary_erosion(mask, iterations=1)
+        inner2 = ndimage.binary_erosion(inner1, iterations=1)
+    else:
+        inner1 = inner2 = None
+    return D, src_ok, inner1, inner2
+
+
+def match_texture(base: np.ndarray, mask: np.ndarray, filled: np.ndarray, scale: float, seed: int = 12345,
+                  prep: tuple | None = None) -> np.ndarray:
     """洞裡補上這張圖自己的噪聲紋理，回傳 filled＋紋理（洞外不動）。
     紋理＝洞外 TEXTURE_SCALE px 以下的起伏（高通，只用洞外的像素算），一塊塊（TEXTURE_TILE px）搬進洞裡：每一塊在
     16 個隨機的地方裡挑亮度（噪聲強度）接近、沒有星雲結構、搬過去的像素都不在別的洞裡的，再乘上兩邊噪聲強度的比
@@ -1088,9 +1105,9 @@ def match_texture(base: np.ndarray, mask: np.ndarray, filled: np.ndarray, scale:
         return filled
     px = 1.0 / max(scale, 1e-6)
     s = TEXTURE_SCALE * px
-    D = base - _masked_blur(base, ~mask, s)
     # 可以搬的地方：洞外 2 px 以外（高通只用洞外的像素算，洞邊也量得對；外擴 6 px 的話密集星場剩不到一半）
-    src_ok = ~ndimage.binary_dilation(mask, iterations=max(1, int(round(2 * px))))
+    D, src_ok, inner1, inner2 = prep if prep is not None else texture_prep(base, mask, scale)
+    src_ok = src_ok.copy()
     if src_ok.mean() < 0.05:
         return filled
     T = max(4, int(round(TEXTURE_TILE * px)))
@@ -1162,8 +1179,6 @@ def match_texture(base: np.ndarray, mask: np.ndarray, filled: np.ndarray, scale:
             tex[c, rest] = z * nt[rest]
     # 洞邊漸入：最外一圈 1/3、第二圈 2/3（完整尺寸；快速預覽的一個像素已經是 4 px，不用漸入）
     if px > 0.5:
-        inner1 = ndimage.binary_erosion(mask, iterations=1)
-        inner2 = ndimage.binary_erosion(inner1, iterations=1)
         ramp = ((1.0 + inner1[ys, xs] + inner2[ys, xs]) / 3.0).astype(np.float32)
     else:
         ramp = 1.0
@@ -1266,9 +1281,10 @@ class StarSplit(Tool):
             out.warnings.append(T("AI 去星的模型還沒安裝，改用傳統方法", "The AI star removal model isn't installed; "
                                                               "used the traditional method"))
         L = img.mean(axis=0)
+        f_bg = _pool().submit(_background, L)                 # 跟找星同時算
         stars = detect_stars(L, float(params.get("threshold", 5.0)))
         stars = recenter_stars(L, stars, ctx.scale)
-        hp = L - _background(L)
+        hp = L - f_bg.result()
         flat = saturated_tops(hp, ctx.scale)
         # 星雲的亮結也會被找星抓到：不夠尖銳的不當星（留在無星圖）
         like = star_like(L, stars, ctx.scale, hp, flat)
@@ -1287,6 +1303,7 @@ class StarSplit(Tool):
         core_r = model.hole
         mask = _discs(L.shape, stars.y, stars.x, core_r + grow)
         ctx.check()
+        f_rings = _pool().submit(dark_rings, L, stars, core_r + float(params.get("grow", 2.0)) / ctx.scale, ctx.scale)
         halos = None
         if params.get("spikes", True):
             ratio = state.notes.get("main", {}).get("noise_ratio")
@@ -1303,23 +1320,41 @@ class StarSplit(Tool):
             ctx.view["spike_angle"] = angle
         ratio = state.notes.get("main", {}).get("noise_ratio")
         mask |= bright_neighbours(L, mask, ctx.scale, float(ratio[0]) if ratio else 1.0, bg=bg)
-        mask |= dark_rings(L, stars, core_r + float(params.get("grow", 2.0)) / ctx.scale, ctx.scale)
+        mask |= f_rings.result()
         ctx.view["holes"] = mask                       # 實際補掉的範圍（給檢查工具、之後介面顯示用）
         ctx.progress(0.4, "inpaint")
         if halos is not None:
             # 星暈淡的部分少扣一點（r²／(r＋0.3σ)），無星圖扣多少、星點層就放多少：星暈外圍量到噪聲裡
             # （AI 降噪後量得很遠），整個扣的話中等亮度的星周圍各有一圈淡淡的光盤；只在星點層打折的話，
             # 淡的星暈兩邊都沒了，合成後每顆星的位置一個暗洞。以前是 r²／(r＋σ)：星暈再亮都留 1σ，亮星整個洞偏亮
-            for c in range(img.shape[0]):
+            def _soften(c: int) -> None:                 # 各色版同時算（每個色版只寫自己那一層）
                 n = FOOT_LEVEL * ops.pixel_noise(img[c])
                 halos[c] = halos[c] * halos[c] / (halos[c] + n + 1e-12)
+            for f in [_pool().submit(_soften, c) for c in range(img.shape[0])]:
+                f.result()
         base = img - halos if halos is not None else img
+        # 遮罩邊緣往內的距離（只需要到 4 px；整張的距離轉換很慢）：只看遮罩，跟補洞同時算
+        reach = int(np.ceil(4.0 / ctx.scale))
+
+        def _edge() -> np.ndarray:
+            dist = np.zeros(mask.shape, np.float32)
+            inner = mask
+            for _k in range(reach + 1):
+                dist += inner
+                inner = ndimage.binary_erosion(inner, iterations=1)
+                if not inner.any():
+                    break
+            return ops.smoothstep(0.0, 4.0 / ctx.scale, dist).astype(np.float32)
+
+        f_edge = _pool().submit(_edge)
+        f_prep = _pool().submit(texture_prep, base, mask, ctx.scale) if params.get("texture", True) else None
         smooth = fill_holes(base, mask, ctx.scale, ctx.check)
         ctx.check()
         if params.get("ai_fill", True):
             from . import ai as tai
-            big = big_holes(mask, ctx.scale)
-            if tai.available_inpaint() and big.any():
+            # 先看有沒有模型再量大洞（沒模型時白算 0.25 秒）
+            big = big_holes(mask, ctx.scale) if tai.available_inpaint() else None
+            if big is not None and big.any():
                 # 平滑內插在大的洞（亮星、星暈）中間是一塊沒有紋路的平面；AI 延續周圍星雲的樣子。
                 # 小的洞內插＋噪聲紋理就跟周圍一樣了（第二、三步之後量的），不用 AI
                 notes = state.notes.get("main", {})
@@ -1330,19 +1365,13 @@ class StarSplit(Tool):
         # 每顆星周圍多一個帶噪聲的亮盤（遮罩範圍），合成後變成一圈光暈。遮罩邊緣漸變
         # 遮罩邊緣往內 4 px 漸變、噪聲門檻用平滑的曲線（r²／(r＋σ)，大的值≈r−σ），不然星點層拉伸後
         # 光暈在遮罩邊緣突然切掉，星點外圍看起來有一圈邊
+        # 無星圖的紋理只看補好的背景，跟星點層同時算
+        f_tex = (_pool().submit(match_texture, base, mask, smooth, ctx.scale, prep=f_prep.result())
+                 if f_prep is not None else None)
         resid = img_all - smooth
-        # 遮罩邊緣往內的距離（只需要到 4 px；整張的距離轉換很慢）
-        reach = int(np.ceil(4.0 / ctx.scale))
-        dist = np.zeros(mask.shape, np.float32)
-        inner = mask
-        for _k in range(reach + 1):
-            dist += inner
-            inner = ndimage.binary_erosion(inner, iterations=1)
-            if not inner.any():
-                break
-        edge = ops.smoothstep(0.0, 4.0 / ctx.scale, dist).astype(np.float32)
-        layers = []
-        for c in range(img.shape[0]):
+        edge = f_edge.result()
+
+        def _star_plane(c: int) -> np.ndarray:
             # 淡的部分（幾倍噪聲以內）先模糊再取：星點外圍那圈光只有幾個 σ，噪聲一抖一半的像素變 0，星點層拉伸很強，
             # 外圍變成亮暗交錯的一圈碎點、合成後像黑圈（LBN576 亮星，2026-10-19）。亮的星核照原本的值，不會變糊
             n = ops.pixel_noise(img[c])
@@ -1352,13 +1381,14 @@ class StarSplit(Tool):
             soft = r * r / (r + n + 1e-12) * edge + wings[c] * (1.0 - edge)
             if halos is not None:
                 soft += halos[c] * (1.0 - edge)
-            layers.append(soft)
-        stars_layer = np.stack(layers).astype(np.float32)
+            return soft
+
+        # 各色版同時算（f_tex 在跑時池子還有空位：池子 4 個、這裡最多同時 1＋3 個）
+        futs = [_pool().submit(_star_plane, c) for c in range(img.shape[0])]
+        stars_layer = np.stack([f.result() for f in futs]).astype(np.float32)
         if img.shape[0] >= 3 and params.get("fringes", True):
             stars_layer = smooth_star_colour(stars_layer, 2.0 / ctx.scale)
-        starless = smooth
-        if params.get("texture", True):
-            starless = match_texture(base, mask, smooth, ctx.scale)
+        starless = f_tex.result() if f_tex is not None else smooth
         out.layers = {"starless": starless.astype(np.float32), "stars": stars_layer}
         ph = state.phase.get("main", "linear")
         out.phase = {"starless": ph, "stars": ph}
@@ -1436,6 +1466,20 @@ def ai_texture_weight(img: np.ndarray, starless: np.ndarray, holes: np.ndarray, 
 
 
 register(StarSplit())
+
+# 去星裡互相獨立的幾段同時算（2026-12-08 使用者：運算時 CPU 只有 2 核 4 緒在動；完整解析度去星 13.6 秒只用 1 個核心）。
+# 大陣列的 numpy／scipy 運算會放開 GIL。不跟 ops 的分條執行緒池共用：這裡的工作裡面還會呼叫 ops.map_rows，共用會互等。
+# 只把「本來就互不相干」的幾段排在一起，每段算的東西、順序都沒變，結果跟一段一段算逐位元相同
+_split_pool: ThreadPoolExecutor | None = None
+_split_lock = threading.Lock()
+
+
+def _pool() -> ThreadPoolExecutor:
+    global _split_pool
+    with _split_lock:
+        if _split_pool is None:
+            _split_pool = ThreadPoolExecutor(4, thread_name_prefix="studio-split")
+        return _split_pool
 
 
 class StarMerge(Tool):
