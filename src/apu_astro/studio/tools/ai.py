@@ -406,6 +406,47 @@ def guard_diffuse(x: np.ndarray, y: np.ndarray, check=lambda: None, removed: np.
     return out
 
 
+TEXTURE_FOOT = 0.5      # 紋理：模型拿掉的量（模糊 1 px）超過這麼多 σ 的地方，再外擴 2 px
+TEXTURE_HP = 1.5        # 量細噪聲用的高通（減掉模糊這麼多 px 的）
+TEXTURE_WIN = 1.5       # 局部噪聲強度：高通平方模糊這麼多 px 再開根號（3 px 的話小星的範圍被外圈的噪聲撐高，只補到 0.72～0.79）
+
+
+def _local_rms(a: np.ndarray) -> np.ndarray:
+    hp = (a - ops.blur(a, TEXTURE_HP)).astype(np.float32)
+    return np.sqrt(np.maximum(ops.blur(hp * hp, TEXTURE_WIN), 0)).astype(np.float32)
+
+
+def guard_texture(x: np.ndarray, y: np.ndarray, check=lambda: None, removed: np.ndarray | None = None,
+                  scale: float = 1.0) -> np.ndarray:
+    """模型拿掉星點的地方補回缺的噪聲紋理。模型在拿掉的地方輸出的是「平均的猜測」：細噪聲只剩周圍的 13～78%
+    （越亮的星越平；output/ai/starless_scratch/disc_texture.py，六塊實拍），亮星的位置一塊沒有紋理的平滑圓盤，
+    拉伸後像補過的痕跡（2026-12-09 跟 StarNet v1 比看到的，它那裡有紋理）。
+    做法：拿掉的範圍裡量局部細噪聲（高通後的 RMS），跟範圍外調和內插進來的比，缺的部分（√(1−比²)）用傳統去星的
+    match_texture 從這張圖別處搬噪聲紋理補上（亮度接近、沒有結構的地方，依噪聲隨亮度的曲線調強度）。
+    本來就有噪聲的地方（比≈1）不加。"""
+    from .stars import match_texture
+    R = guard_removed(x, y) if removed is None else removed
+    M = R > TEXTURE_FOOT
+    if not M.any():
+        return y
+    px = 1.0 / max(scale, 1e-6)
+    M = ndimage.binary_dilation(M, iterations=max(1, int(round(2 * px))))
+    check()
+    L = y.mean(axis=0).astype(np.float32)
+    got = _local_rms(L)
+    # 期望的噪聲：範圍外（再外擴 TEXTURE_WIN 才不被範圍裡的平滑拉低）的局部噪聲內插進來
+    edge = ndimage.binary_dilation(M, iterations=int(math.ceil(2 * TEXTURE_WIN)))
+    want = backend.harmonic_fill(got[None], edge)[0]
+    ratio = got / np.maximum(want, 1e-6)
+    w = np.sqrt(np.clip(1.0 - ratio * ratio, 0.0, 1.0)).astype(np.float32)
+    w = np.where(M, ops.blur(w, 1.0), 0.0).astype(np.float32)
+    if not (w > 0.05).any():
+        return y
+    check()
+    tex = match_texture(y, M, y, scale) - y
+    return (y + tex * w[None]).astype(np.float32)
+
+
 def starless_zoom(fwhm: float | None, most: int = 4) -> int:
     """星點這麼小（這個解析度的 FWHM，px，不含像素本身的寬度）要先放大幾倍再給模型：放大後要有 2.2 px 左右。
     訓練的星大多 1.3～6 px，太小的漏很多（縮小 4 倍直接跑：LBN576、IC434、M31 漏掉 27～40% 的星點像素；
@@ -425,7 +466,8 @@ def starless_planes(planes: np.ndarray, units: list[tuple[float, float]], ctx: C
     不縮小），DirectML 每種輸入大小要編譯一次，大小一樣只編譯一次。影像比窗小就整張（邊長補到 32 的倍數）。
     zoom（starless_zoom）：先放大 zoom 倍再給模型、縮回來（_zoom_back）；局部背景的格子也縮小 zoom 倍（＝放大後的 32 px）。
     放大後不大（ZOOM_WHOLE_MAX）整張放大一次再分塊，不然每個窗各自放大。
-    guard：模型的結果再過三道保護（guard_diffuse 離星點遠、大尺度被拿掉的光補回，guard_dark 亮星挖過頭補回、guard_colour 星點範圍的低頻色彩用周圍的）。"""
+    guard：模型的結果再過四道保護（guard_diffuse 離星點遠、大尺度被拿掉的光補回，guard_dark 亮星挖過頭補回、guard_colour 星點範圍的低頻色彩用周圍的、
+    guard_texture 拿掉星點的地方補回缺的噪聲紋理）。"""
     C, h, w = planes.shape
     zoom = int(zoom) if int(zoom) in STARLESS_ZOOMS else 1
     x = np.stack([(p - s) / g for p, (s, g) in zip(planes, units)]).astype(np.float32)
@@ -453,6 +495,7 @@ def starless_planes(planes: np.ndarray, units: list[tuple[float, float]], ctx: C
         y = guard_dark(x, y, check, removed)
         if C == 3:
             y = guard_colour(x, y, check, removed)
+        y = guard_texture(x, y, check, removed, ctx.scale if ctx is not None else 1.0)
         if ctx is not None:
             ctx.progress(0.8, "ai")
     return np.stack([y[c] * g + s for c, (s, g) in enumerate(units)]).astype(np.float32)

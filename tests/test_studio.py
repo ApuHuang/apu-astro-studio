@@ -961,3 +961,49 @@ def test_deconvolution_does_not_dig_dark_rings():
     L = img.mean(axis=0)
     sky, sig = ops.robust_stats(L)
     assert float(out.min()) >= min(float(L.min()), sky - 1.5 * sig)
+
+
+def _fine(a):
+    d = (a[:, 1:] - a[:, :-1]).ravel()
+    return float(np.median(np.abs(d - np.median(d))) * 1.4826 / np.sqrt(2))
+
+
+def test_guard_texture_refills_smooth_disc_without_bias():
+    # 2026-12-09：模型拿掉亮星的地方輸出一塊沒有噪聲的平滑圓盤（細噪聲只剩周圍的 13～40%），拉伸後像補過的痕跡
+    from apu_astro.studio.tools import ai as tai
+    n = 400
+    rng = np.random.default_rng(5)
+    sky = rng.normal(0, 1, (3, n, n)).astype(np.float32)
+    star = _moffat(n, 200, 200, 3000.0, alpha=4.0)
+    x = sky + star[None]
+    yy, xx = np.mgrid[:n, :n]
+    disc = (yy - 200) ** 2 + (xx - 200) ** 2 <= 18 ** 2
+    y = sky.copy()
+    y[:, disc] = 0.0                              # 模型的「平均猜測」：沒有紋理
+    out = tai.guard_texture(x, y)
+    inner = (yy - 200) ** 2 + (xx - 200) ** 2 <= 12 ** 2
+    ring = ((yy - 200) ** 2 + (xx - 200) ** 2 >= 40 ** 2) & ((yy - 200) ** 2 + (xx - 200) ** 2 <= 80 ** 2)
+    L, Ly = out.mean(0), y.mean(0)
+    box = (slice(188, 213), slice(188, 213))
+    assert _fine(Ly[box]) < 0.05
+    ratio = _fine(L[box]) / _fine(L[ring.nonzero()[0].min():ring.nonzero()[0].max(), 100:300])
+    assert 0.75 < ratio < 1.3
+    assert abs(float(L[inner].mean())) < 0.15                # 加的是紋理，不改亮度
+    assert np.array_equal(out[:, ~ndimage_dilate(disc, 30)], y[:, ~ndimage_dilate(disc, 30)])
+
+
+def test_guard_texture_leaves_noisy_areas_alone():
+    # 模型拿掉了但那裡本來就有噪聲（比≈1）：幾乎不加
+    from apu_astro.studio.tools import ai as tai
+    n = 300
+    rng = np.random.default_rng(6)
+    sky = rng.normal(0, 1, (3, n, n)).astype(np.float32)
+    star = _moffat(n, 150, 150, 200.0, alpha=3.0)
+    out = tai.guard_texture(sky + star[None], sky)
+    d = (out - sky).mean(0)
+    assert float(np.sqrt(np.mean(d[140:161, 140:161] ** 2))) < 0.35
+
+
+def ndimage_dilate(m, r):
+    from scipy import ndimage
+    return ndimage.binary_dilation(m, iterations=r)
