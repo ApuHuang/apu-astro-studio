@@ -1007,3 +1007,69 @@ def test_guard_texture_leaves_noisy_areas_alone():
 def ndimage_dilate(m, r):
     from scipy import ndimage
     return ndimage.binary_dilation(m, iterations=r)
+
+
+def test_restore_faint_gives_back_removed_star_light_only():
+    # 2026-12-09：AI 降噪把暗星的光拿走一部分（實拍最暗一成 p10 0.57～0.72）；restore_faint 照星點形狀還回去，不還噪聲
+    from apu_astro.studio.tools import ai as tai
+    n = 300
+    rng = np.random.default_rng(8)
+    sky = rng.normal(0, 1, (n, n)).astype(np.float32)
+    pts = [(60 + 45 * i, 60 + 45 * j) for i in range(5) for j in range(5)]
+    star = sum(_moffat(n, cy, cx, 8.0, alpha=1.6, beta=3.0) for cy, cx in pts)
+    x = sky + star
+    y = (star * 0.5).astype(np.float32)           # 「AI」：噪聲全拿掉，星光拿掉一半
+    out, k = tai.restore_faint([x], [y])
+    assert k >= 20
+    flux = lambda a: sum(float(a[cy - 4:cy + 5, cx - 4:cx + 5].sum()) for cy, cx in pts)
+    assert flux(y) / flux(star) < 0.55
+    assert 0.85 < flux(out[0]) / flux(star) < 1.15
+    far = np.ones((n, n), bool)
+    for cy, cx in pts:
+        far[cy - 10:cy + 11, cx - 10:cx + 11] = False
+    # 離星遠的地方：只有少數被當成星的噪聲尖峰（4σ 門檻，實拍 M81 假的約 6%）還回一小團，沒有把噪聲整片加回來
+    assert float((np.abs(out[0] - y)[far] > 0.3).mean()) < 0.005
+
+
+def test_keep_grain_evens_out_the_scales():
+    # 2026-12-09：AI 降噪細顆粒剩 18%、8 px 的斑剩 64～68%（油畫感）；keep_grain 把 1～4 px 那幾層的修正量打折，每層剩約 t
+    from apu_astro.studio.tools import ai as tai
+    from apu_astro.studio import ops as sops
+    rng = np.random.default_rng(3)
+    x = rng.normal(0, 1, (400, 400)).astype(np.float32)
+    y = sops.blur(x, 2.0)                              # 「AI」：細的幾乎全拿掉、粗的留著
+    rem = lambda o: [float(np.sqrt(np.mean(l[40:-40, 40:-40] ** 2) / np.mean(lx[40:-40, 40:-40] ** 2)))
+                     for l, lx in zip(tai._grain_layers(o, 1.0), tai._grain_layers(x, 1.0))]
+    before = rem(y)
+    assert before[0] < 0.1 and before[3] > 0.5
+    gains = tai.grain_gains([x], [y], 0.3)
+    assert gains[0] < 1 and gains[1] < 1
+    out = tai.keep_grain([x], [y], gains)[0]
+    after = rem(out)
+    for j in range(tai.GRAIN_LAYERS):
+        if gains[j] < 1:
+            assert 0.2 < after[j] < 0.4, (j, after)
+        else:                                          # 本來就剩超過 t 的層不動
+            assert abs(after[j] - before[j]) < 0.08, (j, after)   # 高斯 DoG 的層有一點重疊
+    assert abs(after[3] - before[3]) < 0.05           # 8 px 以上不動
+    assert tai.keep_grain([x], [y], [1.0, 1.0, 1.0])[0] is y   # t 0／量到不用打折：原封不動
+
+
+def test_ai_denoise_grain_uses_full_resolution_gains_on_preview(monkeypatch):
+    # 保留細顆粒每層的倍數在完整解析度量（有去斑、色彩降噪），快速層讀它的，不自己量
+    from apu_astro.studio.tools import ai as tai
+    from apu_astro.studio.tools import Ctx
+    if not tai.available():
+        pytest.skip("沒有 AI 模型")
+    rng = np.random.default_rng(4)
+    img = (0.1 + 0.01 * rng.normal(0, 1, (3, 128, 128))).astype(np.float32)
+    params = {"amount": 0.85, "mottle": True, "chroma": True, "faint": False, "grain": 0.3}
+    key = ("grain", "main", 0.3, 0.85, True, True, False, "full")
+    seen = []
+    real = tai.keep_grain
+    monkeypatch.setattr(tai, "keep_grain", lambda f, o, g, s=1.0: (seen.append(list(g)), real(f, o, g, s))[1])
+    monkeypatch.setattr(tai, "grain_gains", lambda *a, **k: pytest.fail("快速層不該自己量"))
+    ctx = Ctx(4.0)
+    ctx.stats_read = ({key: [0.5, 0.6, 0.9]},)
+    get("ai_denoise").apply(img, params, ctx, True)
+    assert seen == [[0.5, 0.6, 0.9]]

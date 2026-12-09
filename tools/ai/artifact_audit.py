@@ -64,6 +64,10 @@ def stretch(v: np.ndarray) -> np.ndarray:
 COARSE: tuple[int, ...] = ()   # --coarse：跟工作室一樣加縮小一半那層
 
 
+FAINT = False
+GRAIN = 0.0     # --grain：保留細顆粒（ai.keep_grain）
+
+
 def audit(name: str, path: Path, out: Path) -> dict:
     img, _header = io.load_image(path)
     p = img if img.ndim == 3 else img[None]
@@ -78,7 +82,7 @@ def audit(name: str, path: Path, out: Path) -> dict:
         sky, sig = ai.sky_sigma(p[c])
         planes.append((p[c] - sky) / sig)
         ks.append(sig / ai.sky_sigma(p[c], dist=1)[1])   # 量的時候都換成相鄰差的 σ 單位（不同模型的噪聲量法才能比）
-    xs, outs, _n = ai.denoise_planes(planes, coarse=COARSE)   # 跟後製工作室的 AI 降噪一樣（強度 100%）
+    xs, outs, _n = ai.denoise_planes(planes, coarse=COARSE, faint=FAINT, grain=GRAIN)   # 跟後製工作室的 AI 降噪一樣（強度 100%）
     for xm, om, k in zip(xs, outs, ks):
         xf, o = xm * k, om * k
         fix = o - xf
@@ -137,12 +141,20 @@ def main() -> int:
     ap.add_argument("--out", default="output/ai/audit")
     ap.add_argument("--model", default=None)
     ap.add_argument("--coarse", action="store_true", help="加縮小一半再跑的那層（ai.COARSE）")
+    ap.add_argument("--faint", action="store_true", help="降噪後把暗星被拿走的光還回去（ai.restore_faint）")
+    ap.add_argument("--grain", type=float, default=0.0, help="保留細顆粒的 t（ai.keep_grain；例 0.3）")
     ap.add_argument("--rgb-model", default=None, help="彩色模型（三色一起看）的 ONNX；給了就用它")
     a = ap.parse_args()
     if a.model:
         ai.MODEL = Path(a.model)
     if a.rgb_model:
         ai.MODEL_RGB = Path(a.rgb_model)
+    if a.grain > 0:
+        global GRAIN
+        GRAIN = a.grain
+    if a.faint:
+        global FAINT
+        FAINT = True
     if a.coarse:
         global COARSE
         COARSE = ai.COARSE

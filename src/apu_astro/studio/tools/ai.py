@@ -610,9 +610,113 @@ COARSE_LIMIT = 1.0   # 縮小那層每個像素最多改幾倍噪聲（斑駁只
 COARSE_STRUCT = 3.0  # 縮小那層：中尺度的起伏超過斑駁典型起伏的幾倍就算結構，不改（見 denoise_planes）
 
 
+FAINT_DETECT = 4.0   # 還暗星的光：輸入（模糊 FAINT_MF px）比局部背景亮這麼多倍噪聲的局部最大才算星（M81 假的 6%、NGC1893 0.4%；3.5 倍 14%／4%）
+FAINT_MF = 1.0
+FAINT_AP = 3         # 量拿走多少光：半徑 3 px 的圓，扣掉 5～8 px 一圈的平均（背景被改的部分不算）
+FAINT_PSF = 1.2      # 還回去的形狀（高斯，σ px；0.8～1.6 結果差不多）
+FAINT_MAX = 60.0     # 比背景亮這麼多 σ 以上的星 AI 本來就淡出不動
+
+
+def _excess(L: np.ndarray, sigma: float):
+    mf = ops.blur(L.astype(np.float32), sigma)
+    bg = ndimage.median_filter(mf[::4, ::4], 9)
+    bg = ndimage.zoom(bg, (mf.shape[0] / bg.shape[0], mf.shape[1] / bg.shape[1]), order=1)
+    bg = np.pad(bg, ((0, max(0, mf.shape[0] - bg.shape[0])), (0, max(0, mf.shape[1] - bg.shape[1]))), mode="edge")
+    bg = bg[:mf.shape[0], :mf.shape[1]]
+    d = mf - bg
+    v = d[:: max(1, d.shape[0] // 1024), :: max(1, d.shape[1] // 1024)]
+    return d, float(np.median(np.abs(v - np.median(v)))) * 1.4826, bg
+
+
+def restore_faint(xs: list[np.ndarray], outs: list[np.ndarray], scale: float = 1.0,
+                  amount: float = 1.0) -> tuple[list[np.ndarray], int]:
+    """AI 降噪把暗星的光拿走一部分（M81／NGC1893 實拍深答案：最暗一成的星光度 p10 只剩 0.57～0.72，
+    GraXpert 0.86～0.94）。MSE 的模型對「孤立的一點」只能猜平均，暗星跟噪聲的尖峰分不清就留一半。
+    降噪後把每顆暗星被拿走的光（降噪前後差在 3 px 圓裡的總和、扣掉外圈的平均）照星點的形狀放回去：
+    只還光、不還噪聲（放回去的是平滑的高斯）。找星在降噪前的輸入上（xs，σ 單位），門檻 4 倍噪聲：
+    比較低的話假星（噪聲尖峰）急增（3 倍時 M81 36%）。實拍：p10 M81 0.72 → 0.92、NGC1893 0.57 → 0.84，
+    天空、斑駁、色彩不變。回傳 (結果, 還了幾顆)。"""
+    x = np.stack(xs).astype(np.float32)
+    L = x.mean(axis=0)
+    px = 1.0 / max(scale, 1e-6)
+    d, s, bg = _excess(L, max(FAINT_MF * px, 0.5))
+    peak = (d == ndimage.maximum_filter(d, 5)) & (d > FAINT_DETECT * s) & (L - bg < FAINT_MAX)
+    H, W = L.shape
+    r1 = int(math.ceil(max(FAINT_AP * px, 1.0) + max(5 * px, 3.0)))
+    peak[:r1], peak[-r1:], peak[:, :r1], peak[:, -r1:] = False, False, False, False
+    iy, ix = np.nonzero(peak)
+    if iy.size == 0:
+        return outs, 0
+    yy, xx = np.mgrid[-r1:r1 + 1, -r1:r1 + 1]
+    rr = np.hypot(yy, xx)
+    ap = max(FAINT_AP * px, 1.0)                       # 快速預覽（縮小 4 倍）星點只有 1～2 px：圈不能小於 1 px
+    inner = rr <= ap
+    ring = (rr >= ap + max(2 * px, 1.0)) & (rr <= ap + max(5 * px, 3.0))
+    oy_in, ox_in = yy[inner], xx[inner]
+    oy_r, ox_r = yy[ring], xx[ring]
+    res = []
+    for xc, oc in zip(xs, outs):
+        R = (xc - oc).astype(np.float32)
+        tot = R[iy[:, None] + oy_in, ix[:, None] + ox_in].sum(1)
+        rim = R[iy[:, None] + oy_r, ix[:, None] + ox_r].mean(1)
+        D = np.maximum(tot - rim * inner.sum(), 0) * amount
+        delta = np.zeros((H, W), np.float32)
+        np.add.at(delta, (iy, ix), D.astype(np.float32))
+        res.append((oc + ops.blur(delta, max(FAINT_PSF * px, 0.5))).astype(np.float32))
+    return res, int(iy.size)
+
+
+GRAIN_SIGMAS = (0.0, 0.7, 1.5, 3.0, 6.0)   # 層 j＝G(σj) − G(σj+1)：約 1、2、4、8 px（完整尺寸的像素）
+GRAIN_LAYERS = 3                            # 只調 1～4 px 那三層；8 px 以上本來就剩很多，不動
+
+
+def _grain_layers(e: np.ndarray, scale: float) -> list[np.ndarray]:
+    """e 拆成 GRAIN_SIGMAS 的 DoG 層（σ 換算成這個解析度的像素；太小的 σ 當成 0）。"""
+    g = []
+    for s in GRAIN_SIGMAS:
+        s = s / max(scale, 1e-6)
+        g.append(e if s < 0.25 else ops.blur(e.astype(np.float32), s))
+    return [g[j] - g[j + 1] for j in range(len(GRAIN_SIGMAS) - 1)]
+
+
+def grain_gains(fixed: list[np.ndarray], outs: list[np.ndarray], target: float, scale: float = 1.0) -> list[float]:
+    """各尺度分開調強度的倍數 a_j：只看天空（輸入亮度 < 中位數），量亮度第 j 層降噪後剩多少（r_j），
+    1～4 px 那幾層的修正量乘 a_j＝(1−t)/(1−r_j)（最多 1），讓每層都剩約 t。不用答案、只看這張圖自己。"""
+    X = np.mean(fixed, axis=0).astype(np.float32)
+    Y = np.mean(outs, axis=0).astype(np.float32)
+    sky = X < np.quantile(X[:: 4, :: 4], 0.5)
+    lx, ly = _grain_layers(X, scale), _grain_layers(Y, scale)
+    a = []
+    for j in range(GRAIN_LAYERS):
+        ex = float(np.mean(lx[j][sky] ** 2))
+        if ex <= 1e-12:            # 這一層在這個解析度不存在（快速預覽上 1～2 px 那幾層）
+            a.append(1.0)
+            continue
+        r = math.sqrt(float(np.mean(ly[j][sky] ** 2)) / ex)
+        a.append(float(min(1.0, (1 - target) / max(1 - r, 1e-3))))
+    return a
+
+
+def keep_grain(fixed: list[np.ndarray], outs: list[np.ndarray], gains: list[float],
+               scale: float = 1.0) -> list[np.ndarray]:
+    """「保留細顆粒」：AI 降噪細的（1～2 px）剩 18%、8 px 的斑駁剩 64～68%，看起來像油畫（深疊的每一層剩一樣多）。
+    把 1～4 px 那幾層的修正量打折（gains，見 grain_gains），每層剩約一樣多，看起來像疊了更多張，不是被抹平。
+    M81／NGC1893 實拍深答案（去斑＋色彩＋保留暗星，t 0.30）：粗/細 3.3～3.9 → 1.5～1.65，暗星不變。"""
+    if all(g >= 1.0 for g in gains):
+        return outs
+    res = []
+    for x, y in zip(fixed, outs):
+        fl = _grain_layers((y - x).astype(np.float32), scale)
+        add = sum((g - 1.0) * f for g, f in zip(gains, fl[:len(gains)]) if g < 1.0)
+        res.append((y + add).astype(np.float32))
+    return res
+
+
 def denoise_planes(xs: list[np.ndarray], amount: float = 1.0, ctx: Ctx | None = None,
                    protect_stars: bool = False, coarse: tuple[int, ...] = (),
-                   chroma: float = 0.0, rgb: bool | None = None) -> tuple[list[np.ndarray], list[np.ndarray], int]:
+                   chroma: float = 0.0, rgb: bool | None = None,
+                   faint: bool = False, scale: float = 1.0, grain: float = 0.0,
+                   grain_gains_fn=None) -> tuple[list[np.ndarray], list[np.ndarray], int]:
     """一組色版（各自的噪聲單位）完整的 AI 降噪：補暗點 → 模型 → 亮處淡出 → 去掉淡出造成的低頻。
     淡出權重三色共用（用三色平均的亮度）：各自算的話，偏黃的星系裡紅色版淡出得多、藍色版修得多，星點會變色。
     coarse：再縮小這幾倍各跑一次，只取修正量放大加回去（亮處照完整解析度的亮度淡出）。模型只看得到幾個像素的
@@ -649,6 +753,13 @@ def denoise_planes(xs: list[np.ndarray], amount: float = 1.0, ctx: Ctx | None = 
         outs = _coarse_pass(outs, f, amount, ctx)
     if chroma > 0 and len(outs) >= 3:
         outs = smooth_chroma(outs, chroma)
+    if grain > 0:
+        # grain_gains_fn：後製工作室用 ctx.stat 包起來（完整解析度量的回灌給快速層與預覽區）
+        gains = (grain_gains_fn(fixed, outs) if grain_gains_fn is not None
+                 else grain_gains(fixed, outs, grain, scale))
+        outs = keep_grain(fixed, outs, gains, scale)
+    if faint:
+        outs, _n = restore_faint(fixed, outs, scale, amount)
     return fixed, outs, n_dark
 
 
@@ -789,7 +900,7 @@ class AIDenoise(Tool):
 
     def defaults(self) -> dict:
         # 去斑、色彩降噪預設關（2026-10-19 使用者試過，覺得沒有它們的第一版效果最好）
-        return {"amount": 0.85, "mottle": False, "chroma": False}
+        return {"amount": 0.85, "mottle": False, "chroma": False, "faint": False, "grain": 0.0}
 
     def controls(self) -> list[dict]:
         return [slider("amount", T("強度", "Amount"), 0, 1, 0.05, "{:.0%}",
@@ -799,6 +910,16 @@ class AIDenoise(Tool):
                        help=T("縮小一半再跑一次 AI，去掉一塊塊的大顆噪聲。只在完整解析度做（快速預覽本來就看不到）。",
                               "Runs the AI again at half size to remove blotchy large-scale noise. Full resolution "
                               "only (the quick preview doesn't show it anyway).")),
+                toggle("faint", T("保留暗星", "Keep faint stars"),
+                       help=T("AI 會把很暗的星當成噪聲拿掉一部分；打開後把被拿走的光照星點的形狀還回去（不還噪聲）。",
+                              "The AI partly removes very faint stars as if they were noise; this puts their light back "
+                              "in the shape of a star (without the noise).")),
+                slider("grain", T("保留細顆粒", "Keep fine grain"), 0, 0.6, 0.05, "{:.0%}",
+                       help=T("AI 把細的顆粒去得很乾淨、大顆的斑留比較多，看起來像油畫。打開後細的顆粒留下這麼多"
+                              "（跟大顆的差不多），看起來像疊了更多張。0＝不調。",
+                              "The AI removes fine grain almost completely but leaves more of the larger blotches, "
+                              "which looks painterly. This keeps this much of the fine grain (about as much as the "
+                              "coarse), so it looks like a deeper stack. 0 = off.")),
                 toggle("chroma", T("色彩降噪", "Colour noise reduction"),
                        help=T("背景的彩色小點（綠點、紅點）抹平，亮度細節不動；星點與亮的地方保留顏色。只在完整解析度做。",
                               "Smooths coloured specks in the background without touching luminance detail; stars and "
@@ -858,8 +979,24 @@ class AIDenoise(Tool):
         full = ctx.scale < 1.5
         coarse = COARSE if full and params.get("mottle", False) else ()
         chroma = CHROMA_SIGMA / ctx.scale if full and params.get("chroma", False) else 0.0
+        faint = bool(params.get("faint", False))
+        grain = float(params.get("grain", 0.0))
+        gkey = ("grain", ctx.layer, round(grain, 3), round(amount, 3), bool(params.get("mottle", False)),
+                bool(params.get("chroma", False)), faint)
+
+        def gains_fn(fixed, outs):
+            # 每層剩多少在完整解析度量（有去斑、色彩降噪），回灌給快速層、互動層、預覽區（層的 σ 依倍率換算）；
+            # 完整解析度還沒算過時，快速層量自己的（另一個鍵，不污染完整解析度的）
+            if full:
+                return ctx.stat(gkey + ("full",), lambda: grain_gains(fixed, outs, grain, ctx.scale))
+            for d in ctx.stats_read:
+                if gkey + ("full",) in d:
+                    return d[gkey + ("full",)]
+            return ctx.stat(gkey + ("quick",), lambda: grain_gains(fixed, outs, grain, ctx.scale))
+
         _fixed, outs, n_dark = denoise_planes([(img[c] - sky) / sig for c, (sky, sig) in enumerate(units)],
-                                              amount, ctx, coarse=coarse, chroma=chroma)
+                                              amount, ctx, coarse=coarse, chroma=chroma,
+                                              faint=faint, scale=ctx.scale, grain=grain, grain_gains_fn=gains_fn)
         ctx.view["dark_fixed"] = n_dark
         return np.stack([o * sig + sky for o, (sky, sig) in zip(outs, units)]).astype(np.float32)
 
