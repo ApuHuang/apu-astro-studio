@@ -501,20 +501,29 @@ def starless_planes(planes: np.ndarray, units: list[tuple[float, float]], ctx: C
     return np.stack([y[c] * g + s for c, (s, g) in enumerate(units)]).astype(np.float32)
 
 
-_noise_dist_cache: dict[str, int] = {}
+_model_meta_cache: dict[str, dict] = {}
+
+
+def _model_meta() -> dict:
+    key = str(MODEL)
+    if key not in _model_meta_cache:
+        try:
+            _model_meta_cache[key] = dict(json.loads(MODEL.with_suffix(".json").read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            _model_meta_cache[key] = {}
+    return _model_meta_cache[key]
 
 
 def noise_dist() -> int:
     """模型訓練時量噪聲用相隔幾列的像素差（模型旁邊的 n2n.json；沒有＝1，相鄰像素，第八版）。
     推論要跟訓練用一樣的量法，不然噪聲單位不一樣（見 tools/ai/train_n2n.py 的 robust_sky_sigma）。"""
-    key = str(MODEL)
-    if key not in _noise_dist_cache:
-        meta = MODEL.with_suffix(".json")
-        try:
-            _noise_dist_cache[key] = int(json.loads(meta.read_text(encoding="utf-8")).get("noise_dist", 1))
-        except (OSError, ValueError):
-            _noise_dist_cache[key] = 1
-    return _noise_dist_cache[key]
+    return int(_model_meta().get("noise_dist", 1))
+
+
+def guard_sigma() -> float:
+    """推論後在天空再高通一次的尺度：跟模型訓練時的修正量高通一樣（n2n.json 的 hp；沒有＝GUARD_SIGMA 3 px）。
+    第十五版起模型可以改到 12 px 以上的斑，推論再切回 3 px 的話等於白練。"""
+    return float(_model_meta().get("hp", GUARD_SIGMA))
 
 
 def sky_sigma(a: np.ndarray, dist: int | None = None) -> tuple[float, float]:
@@ -612,8 +621,8 @@ COARSE_STRUCT = 3.0  # 縮小那層：中尺度的起伏超過斑駁典型起伏
 
 FAINT_DETECT = 4.0   # 還暗星的光：輸入（模糊 FAINT_MF px）比局部背景亮這麼多倍噪聲的局部最大才算星（M81 假的 6%、NGC1893 0.4%；3.5 倍 14%／4%）
 FAINT_MF = 1.0
-FAINT_AP = 3         # 量拿走多少光：半徑 3 px 的圓，扣掉 5～8 px 一圈的平均（背景被改的部分不算）
-FAINT_PSF = 1.2      # 還回去的形狀（高斯，σ px；0.8～1.6 結果差不多）
+FAINT_AP = 5         # 量拿走多少光：半徑 5 px 的圓（第十六版模型的修正量到 12 px，3 px 的圈量不到；M81／NGC1893 p10 0.85／0.75 → 0.93／0.81），扣掉外面 7～10 px 一圈的平均（背景被改的部分不算）
+FAINT_PSF = 1.5      # 還回去的形狀（高斯，σ px）
 FAINT_MAX = 60.0     # 比背景亮這麼多 σ 以上的星 AI 本來就淡出不動
 
 
@@ -747,7 +756,7 @@ def denoise_planes(xs: list[np.ndarray], amount: float = 1.0, ctx: Ctx | None = 
     for x, pred in zip(fixed, preds):
         fix = (pred - x) * w
         # 淡出後修正量又有一點低頻（星點周圍）；在權重高的地方再高通一次，星點核心（權重低）不動
-        fix = fix - ops.blur(fix.astype(np.float32), GUARD_SIGMA) * w
+        fix = fix - ops.blur(fix.astype(np.float32), guard_sigma()) * w
         outs.append((x + fix * amount).astype(np.float32))
     for f in coarse:
         outs = _coarse_pass(outs, f, amount, ctx)
@@ -879,7 +888,7 @@ def denoise_plane(x: np.ndarray, ctx: Ctx | None = None, tile: int = 640, pad: i
             out[y:y + th, xx:xx + tw] = res[y - y0:y - y0 + th, xx - x0:xx - x0 + tw]
     if guard:
         fix = x - out
-        out = x - (fix - ops.blur(fix.astype(np.float32), GUARD_SIGMA))
+        out = x - (fix - ops.blur(fix.astype(np.float32), guard_sigma()))
     return out
 
 
@@ -900,7 +909,7 @@ class AIDenoise(Tool):
 
     def defaults(self) -> dict:
         # 去斑、色彩降噪預設關（2026-10-19 使用者試過，覺得沒有它們的第一版效果最好）
-        return {"amount": 0.85, "mottle": False, "chroma": False, "faint": False, "grain": 0.0}
+        return {"amount": 0.85, "mottle": False, "chroma": False, "faint": True, "grain": 0.0}
 
     def controls(self) -> list[dict]:
         return [slider("amount", T("強度", "Amount"), 0, 1, 0.05, "{:.0%}",
@@ -979,7 +988,7 @@ class AIDenoise(Tool):
         full = ctx.scale < 1.5
         coarse = COARSE if full and params.get("mottle", False) else ()
         chroma = CHROMA_SIGMA / ctx.scale if full and params.get("chroma", False) else 0.0
-        faint = bool(params.get("faint", False))
+        faint = bool(params.get("faint", True))
         grain = float(params.get("grain", 0.0))
         gkey = ("grain", ctx.layer, round(grain, 3), round(amount, 3), bool(params.get("mottle", False)),
                 bool(params.get("chroma", False)), faint)
