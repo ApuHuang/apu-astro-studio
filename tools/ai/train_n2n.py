@@ -58,6 +58,10 @@ IN_SIGMA = 1.5      # 第二個輸入通道：跟模糊這麼多的版本比
 REAL_BRIGHT = 30.0  # 實拍配對比這個亮的地方不算損失
 REAL_STAR = 2.5     # 實拍配對：細節（模糊 1 px 減模糊 4 px）超過這麼多倍噪聲的地方是星點，連周圍都不算損失
 F16_MAX = 6.0e4
+# 第十五版（2026-12-09）：模型自己處理 8 px 以上的斑（以前修正量高通 3 px，只准改 3 px 以內，推論時去斑靠縮小一半再跑）
+LOW_WEIGHT = 1e-2   # 網路輸出被高通拿掉的低頻沒有東西拉住會漂走（彩色模型 fp16 溢位）：拉回 0，不影響結果
+COARSE_SIGMA = 3.0  # 粗尺度誤差：誤差模糊這麼多（4～16 px 的斑）；白噪聲模糊後變異數剩 1/(4πσ²)，乘回去跟逐像素同單位
+FAINT_LO, FAINT_HI = 1.5, 60.0   # 暗星加權：乾淨答案（噪聲庫配對）上細節在這個範圍的地方（σ 單位）
 
 
 # ---------------------------------------------------------------------- 資料
@@ -242,7 +246,7 @@ class Pairs(torch.utils.data.IterableDataset):
             r = rng.random()
             if self.bank is not None and r < self.bank_share:
                 a, b = self.bank.sample(rng)
-                yield (*self._finish(a, b, rng, swap=False), torch.tensor(1.0))
+                yield (*self._finish(a, b, rng, swap=False), torch.tensor(2.0))
                 continue
             if self.synth is not None and r < self.bank_share + self.synth_share:
                 a, b = self.synth.sample(rng)
@@ -358,13 +362,28 @@ class UNet(nn.Module):
         r = self.head(z).float()
         # 高通與限制在 float32 做（混合精度訓練時 fp16 的卷積會溢位變 NaN）
         with torch.autocast(device_type=x.device.type, enabled=False):
-            r = self.highpass(r)
+            hp = self.highpass(r)
+            if self.training:
+                self.low = r - hp                      # 被高通拿掉的低頻（LOW_WEIGHT 拉回 0）
+            r = hp
             residual = noise_scale(x.float()) * LIMIT * torch.tanh(r / LIMIT)
             return x.float() - residual
 
 
+_CK = None
+
+
+def _coarse_blur(e: torch.Tensor) -> torch.Tensor:
+    global _CK
+    if _CK is None or _CK.device != e.device:
+        _CK = gaussian_kernel(COARSE_SIGMA).to(e.device)
+    n = _CK.shape[0] // 2
+    b = F.conv2d(F.pad(e, (n, n, 0, 0), mode="reflect"), _CK.view(1, 1, 1, -1))
+    return F.conv2d(F.pad(b, (0, 0, n, n), mode="reflect"), _CK.view(1, 1, -1, 1))
+
+
 def loss_fn(pred: torch.Tensor, target: torch.Tensor, inp: torch.Tensor, synth: torch.Tensor,
-            l1: bool = False, l2_mix: float = 0.0) -> torch.Tensor:
+            l1: bool = False, l2_mix: float = 0.0, coarse_w: float = 0.0, faint_w: float = 0.0) -> torch.Tensor:
     # 每個地方用自己的噪聲衡量：除以 s²（L1 除以 s）；權重只看輸入（不影響 Noise2Noise 的無偏性）。
     # 實拍配對的亮處不算（兩半 sub 的星點本來就不一樣）
     # l1（第十一版）：平方誤差學到的是「平均」，孤立的一個亮點（可能是噪聲、少數時候是暗星）會留一部分，
@@ -380,10 +399,24 @@ def loss_fn(pred: torch.Tensor, target: torch.Tensor, inp: torch.Tensor, synth: 
         detail = F.avg_pool2d(both, 3, 1, 1) - F.avg_pool2d(both, 9, 1, 4)
         star = F.max_pool2d((detail > REAL_STAR * 0.6).float(), 9, 1, 4) > 0      # 星點，外擴 4 px
         w = torch.where(real & ((level > REAL_BRIGHT) | star), torch.zeros_like(w), w)
+        if faint_w > 0:
+            # 暗星加權：只在答案乾淨的噪聲庫配對（kind 2）上，答案的細節＝真的星，不是噪聲（兩份噪聲的配對用答案選權重會偏）
+            clean = (synth > 1.5).view(-1, 1, 1, 1)
+            td = F.avg_pool2d(target, 3, 1, 1) - F.avg_pool2d(target, 9, 1, 4)
+            fs = F.max_pool2d(((td > FAINT_LO) & (target < FAINT_HI)).float(), 5, 1, 2) > 0
+            w = w * torch.where(clean & fs, 1.0 + faint_w, 1.0)
+    extra = 0.0
+    if coarse_w > 0:
+        # 粗尺度誤差（斑）：只算離被遮掉的地方 9 px 以外（實拍配對兩半的星點差會被模糊帶出來）
+        with torch.no_grad():
+            ok = -F.max_pool2d(-(w > 0).float(), 19, 1, 9)
+            wc = w * ok
+        ec = _coarse_blur(pred - target)
+        extra = coarse_w * 4 * math.pi * COARSE_SIGMA ** 2 * (wc * ec * ec).sum() / wc.numel()
     if l1:
         e = pred - target
-        return (w.sqrt() * e.abs() + l2_mix * w * e * e).sum() / w.numel()
-    return (w * (pred - target) ** 2).sum() / w.numel()
+        return (w.sqrt() * e.abs() + l2_mix * w * e * e).sum() / w.numel() + extra
+    return (w * (pred - target) ** 2).sum() / w.numel() + extra
 
 
 # ---------------------------------------------------------------------- 驗證
@@ -418,7 +451,7 @@ def validate(model: nn.Module, root: Path | list[Path], device) -> dict:
         box = (slice(h // 2 - 600, h // 2 + 600), slice(w // 2 - 900, w // 2 + 900))
         for k in meta["levels"][:3]:
             A = np.load(folder / f"A_{k}.npy", mmap_mode="r")
-            e = {"raw_sky": [], "ai_sky": [], "raw_bright": [], "ai_bright": []}
+            e = {"raw_sky": [], "ai_sky": [], "raw_bright": [], "ai_bright": [], "raw_mottle": [], "ai_mottle": []}
             for c in range(A.shape[0]):
                 sky, sig = robust_sky_sigma(np.asarray(A[c]))
                 a = (np.asarray(A[c][box], np.float32) - sky) / sig
@@ -431,6 +464,10 @@ def validate(model: nn.Module, root: Path | list[Path], device) -> dict:
                     d = (img - t) / sc
                     e[f"{name}_sky"].append(float(np.sqrt(np.mean(d[skym] ** 2))))
                     e[f"{name}_bright"].append(float(np.sqrt(np.mean(d[brightm] ** 2))) if brightm.any() else 0.0)
+                    # 斑（第十五版加）：誤差模糊 4 px 再扣 32 px（兩組 sub 的背景梯度差），只看天空
+                    from scipy import ndimage
+                    m4 = ndimage.gaussian_filter(img - t, 4.0) - ndimage.gaussian_filter(img - t, 32.0)
+                    e[f"{name}_mottle"].append(float(np.sqrt(np.mean(m4[skym] ** 2))))
             res[f"{folder.name}_k{k}"] = {n: round(float(np.mean(v)), 3) for n, v in e.items()}
     model.train()
     return res
@@ -492,14 +529,24 @@ def main() -> int:
                     help="量噪聲用相隔幾列的像素差（1＝相鄰，第八版；4＝不受去馬賽克影響，第十三版）")
     ap.add_argument("--loss", choices=("l2", "l1", "l1l2"), default="l2",
                     help="l1：學中位數（孤立單點整個拿掉，第十一版）；l1l2：L1＋0.25×平方誤差（大誤差不准，避免星點外的環）")
+    ap.add_argument("--coarse-weight", type=float, default=0.0, help="粗尺度（模糊 3 px）誤差的權重（第十五版）")
+    ap.add_argument("--faint-weight", type=float, default=0.0, help="噪聲庫配對上暗星的誤差多算幾倍（第十五版）")
+    ap.add_argument("--low-weight", type=float, default=0.0, help="被高通拿掉的低頻拉回 0（hp 放寬時建議 1e-2）")
+    ap.add_argument("--init", default=None, help="從這個權重接著練")
     a = ap.parse_args()
     root, out = [Path(d) for d in a.data], Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda")
     model = UNet(tuple(a.width), hp_sigma=a.hp).to(device)
+    if a.init:
+        sd = torch.load(a.init)
+        sd = {k: v for k, v in sd.items() if not k.startswith("gk_")}   # 高通的 kernel 照這次的 --hp
+        print("init", a.init, model.load_state_dict(sd, strict=False), flush=True)
     (out / "config.json").write_text(json.dumps({"width": a.width, "scale": a.scale, "hp": a.hp, "mottle": a.mottle, "loss": a.loss,
                                                 "noise_dist": a.noise_dist, "data": a.data, "bank": a.bank,
-                                                "bank_share": a.bank_share, "synth_share": a.synth_share}),
+                                                "bank_share": a.bank_share, "synth_share": a.synth_share,
+                                                "coarse_weight": a.coarse_weight, "faint_weight": a.faint_weight,
+                                                "low_weight": a.low_weight, "init": a.init}),
                                      encoding="utf-8")
     print("params", sum(p.numel() for p in model.parameters()))
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=1e-4)
@@ -529,7 +576,10 @@ def main() -> int:
         x, y, kind = x.to(device, non_blocking=True), y.to(device, non_blocking=True), kind.to(device)
         with torch.autocast("cuda", dtype=torch.float16):
             pred = model(x)
-        loss = loss_fn(pred.float(), y, x, kind, l1=a.loss in ("l1", "l1l2"), l2_mix=0.25 if a.loss == "l1l2" else 0.0)
+        loss = loss_fn(pred.float(), y, x, kind, l1=a.loss in ("l1", "l1l2"), l2_mix=0.25 if a.loss == "l1l2" else 0.0,
+                       coarse_w=a.coarse_weight, faint_w=a.faint_weight)
+        if a.low_weight > 0:
+            loss = loss + a.low_weight * model.low.pow(2).mean()
         if not torch.isfinite(loss):
             skipped += 1
             opt.zero_grad(set_to_none=True)
@@ -569,7 +619,8 @@ def main() -> int:
     torch.onnx.export(model, dummy, out / "n2n.onnx", input_names=["x"], output_names=["y"], opset_version=17,
                       dynamic_axes={"x": {2: "h", 3: "w"}, "y": {2: "h", 3: "w"}}, dynamo=False)
     # 推論端要用一樣的方法量噪聲（studio/tools/ai.py 讀模型旁邊的 n2n.json；沒有這個檔＝相鄰像素差）
-    (out / "n2n.json").write_text(json.dumps({"noise_dist": a.noise_dist}), encoding="utf-8")
+    # hp：推論端在天空再高通一次（GUARD_SIGMA）要跟模型一樣，不然放寬的高通又被切回 3 px
+    (out / "n2n.json").write_text(json.dumps({"noise_dist": a.noise_dist, "hp": a.hp}), encoding="utf-8")
     print("exported", out / "n2n.onnx", f"total {(time.time() - t0) / 60:.1f} min")
     return 0
 
