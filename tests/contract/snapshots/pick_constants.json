@@ -79,7 +79,8 @@
     "moon_illum",
     "iso",
     "gain",
-    "camera"
+    "camera",
+    "trail"
    ]
   ],
   [
@@ -146,6 +147,7 @@
     "__dataclass__": "ScoreConfig",
     "keep_best": null,
     "margin_k": 1.5,
+    "max_trail": 1.6,
     "min_mad": 2.0,
     "min_score": null,
     "min_top": 3,
