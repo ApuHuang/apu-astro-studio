@@ -107,6 +107,15 @@ def main() -> int:
             page.steps_panel.select(int(after or 0))
             page.add_step(kind)
             pump(120.0, lambda: page.chain.cached(page.selected, "quick") is not None and page._job is None)
+        compose = os.environ.get("SHOT_COMPOSE")   # 多張單色合成的設定（json，studio/compose.py 的格式）
+        if compose:
+            import json
+            page._recompose(json.loads(compose))
+            pump(120.0, lambda: page._pending_compose is None and page._job is None and page.wait_idle(0))
+            pump(600.0, lambda: page.chain.cached(last, "quick") is not None and page._job is None)
+        if os.environ.get("SHOT_SOURCE"):          # 右邊顯示來源（合成）面板
+            page.select(-1)
+            pump(60.0, lambda: page._job is None)
         sel = os.environ.get("SHOT_STEP")
         if sel is not None:
             page.steps_panel.select(int(sel))

@@ -37,6 +37,7 @@ from pathlib import Path
 import numpy as np
 from apu_processing import api as papi
 
+from . import compose as mix
 from . import io, masks, ops
 from .tools import Cancelled, Ctx, State, get
 from .tools import geometry as tgeometry
@@ -161,7 +162,7 @@ def apu_steps(color: bool, narrowband: str | None = None) -> list[Step]:
 class Source:
     paths: list[Path]
     coverages: list[Path | None] = field(default_factory=list)
-    compose: dict | None = None          # 多張單色：{"preset": "SHO", "channels": [[role, source, strength], …]}
+    compose: dict | None = None          # 多張單色：{"preset": "SHO", "channels": [[角色, 第幾張, 強度, [r, g, b]], …]}（studio/compose.py）
     image: np.ndarray | None = None      # (C, H, W) 完整尺寸、線性
     header: object = None
     filters: list[str] = field(default_factory=list)
@@ -177,22 +178,21 @@ class Source:
 
     @property
     def narrowband(self) -> str | None:
-        if self.compose and self.compose.get("preset") in ("HOO", "SHO"):
-            return self.compose["preset"]
-        return None
+        return mix.narrowband(self.compose)
 
     def title(self) -> str:
         if self.compose:
-            return f"{self.compose.get('preset')} · " + " + ".join(p.stem for p in self.paths)
+            return f"{mix.label(self.compose)} · " + " + ".join(p.stem for p in self.paths)
         return self.paths[0].name if self.paths else ""
 
     def to_dict(self) -> dict:
         return {"paths": [str(p) for p in self.paths], "coverages": [str(c) if c else None for c in self.coverages],
-                "compose": self.compose}
+                "compose": (mix.to_legacy(self.compose) if mix.is_legacy(self.compose) else self.compose)
+                if self.compose else None}
 
 
 def open_source(paths: list[Path], compose: dict | None = None, coverages: list | None = None) -> Source:
-    """開檔：一張就直接用；好幾張單色就合成（HOO／SHO／RGB）；疊圖紀錄開它主要對齊組的 master。"""
+    """開檔：一張就直接用；好幾張單色就合成（HOO／SHO／RGB／LRGB／自訂，studio/compose.py）；疊圖紀錄開它主要對齊組的 master。"""
     paths = [Path(p) for p in paths]
     records = [p for p in paths if papi.is_recipe(p)]
     if records:
@@ -213,20 +213,26 @@ def open_source(paths: list[Path], compose: dict | None = None, coverages: list 
                 img = img.mean(axis=0)
             planes.append(img)
             headers.append(h)
-        composer = papi.Composer(planes, [p.name for p in paths])
+        names = [p.name for p in paths]
+        planes = mix.same_size(planes, names)          # bin2 的 RGB 放大到 L 的尺寸
+        composer = mix.Mixer(planes, names)
         filters = [str(h.get("FILTER", "")).strip() for h in headers]
-        settings = settings_from_dict(compose, filters) if compose else papi.ComposeSettings.recommended(filters)
+        settings = mix.normalize(compose) if compose else mix.recommended(filters)
         rgb = composer.compose(settings)
-        src = Source(paths, coverages, settings_to_dict(settings), np.ascontiguousarray(rgb, np.float32),
+        src = Source(paths, coverages, settings, np.ascontiguousarray(rgb, np.float32),
                      headers[0], filters, composer)
+    shape = src.image.shape[-2:]
     fractions = []
     for p, c in zip(paths, coverages):
         found = Path(c) if c else papi.find_coverage(p)
         try:
-            fractions.append(papi.load_coverage_fraction(found) if found else None)
+            f = papi.load_coverage_fraction(found) if found else None
         except (OSError, ValueError):
-            fractions.append(None)
-    cov = papi.combine_coverage(fractions, src.image.shape[-2:])
+            f = None
+        if f is not None and f.shape != shape and abs(shape[0] / f.shape[0] / (shape[1] / f.shape[1]) - 1) < 0.01:
+            f = mix.resize(f, shape)
+        fractions.append(f)
+    cov = papi.combine_coverage(fractions, shape)
     if cov is not None:
         good = papi.coverage_good_mask(cov)
         src.coverage_mask = None if good.all() else good
@@ -245,24 +251,12 @@ def _align(src: Source) -> None:
     src.channel_shift = info
 
 
-def settings_to_dict(s) -> dict:
-    return {"preset": s.preset, "channels": [[c.role, c.source, c.strength] for c in s.channels]}
-
-
-def settings_from_dict(d: dict, filters: list[str]):
-    s = papi.ComposeSettings.for_preset(d.get("preset", "HOO"), filters)
-    for i, (_role, source, strength) in enumerate(d.get("channels", [])):
-        if i < len(s.channels):
-            s = s.with_source(i, int(source)).with_strength(i, float(strength))
-    return s
-
-
 def recompose(src: Source, compose: dict) -> None:
     if src.composer is None:
         return
-    settings = settings_from_dict(compose, src.filters)
-    src.compose = settings_to_dict(settings)
-    src.image = np.ascontiguousarray(src.composer.compose(settings), np.float32)
+    compose = mix.normalize(compose)
+    src.compose = compose
+    src.image = np.ascontiguousarray(src.composer.compose(compose), np.float32)
     _align(src)
 
 
@@ -911,7 +905,10 @@ class Chain:
 
     def to_dict(self, meta: dict | None = None) -> dict:
         """專案檔內容（PROJECT_FORMAT）。meta：介面的設定（預設集、清單的顯示方式）。"""
-        return {"format": PROJECT_FORMAT, "source": self.source.to_dict() if self.source else None,
+        src = self.source
+        fmt = PROJECT_FORMAT_COMPOSE if src is not None and src.compose and not mix.is_legacy(src.compose) \
+            else PROJECT_FORMAT
+        return {"format": fmt, "source": src.to_dict() if src else None,
                 "steps": [s.to_dict() for s in self.steps], **(meta or {})}
 
 
@@ -965,9 +962,12 @@ def _downsample_state(st: State, f: int) -> State:
 
 
 # 專案檔格式：/1（0.1.x）＝來源＋步驟；/2（0.2.0）多了 preset（預設集）、view（清單顯示 simple／full）。
-# 讀得懂 /1 與 /2；/1 沒有預設集，用完整清單顯示（跟 0.1.x 看到的一樣）
+# 讀得懂 /1 與 /2；/1 沒有預設集，用完整清單顯示（跟 0.1.x 看到的一樣）。
+# /3（0.6.0）：多張單色合成的通道有顏色（自訂、LRGB）。只有舊格式表達不出來的合成才寫 /3，舊版看到 /3 會說看不懂，
+# 不會讀到一半當掉；其他專案照樣寫 /2，舊版還能開
 PROJECT_FORMAT = "apu-astro-studio/2"
-READABLE_FORMATS = ("apu-astro-studio/1", "apu-astro-studio/2")
+PROJECT_FORMAT_COMPOSE = "apu-astro-studio/3"
+READABLE_FORMATS = ("apu-astro-studio/1", "apu-astro-studio/2", "apu-astro-studio/3")
 
 
 class ProjectFormatError(ValueError):
