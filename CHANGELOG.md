@@ -3,7 +3,7 @@
 版號規則：patch（0.2.x）＝修 bug、小調整、文字、效能，不改行為；minor（0.x.0）＝新功能、預設行為改變、設定或檔案格式改變。
 每一版的完整說明在 [GitHub Releases](https://github.com/ApuHuang/apu-astro-studio/releases)。
 
-## 0.6.0（開發中）
+## 0.6.0
 
 挑片組件：APU Pick 0.9.2（之前 0.9.0）。**挑片結果會變：星點帶尾巴的片以前保留、現在淘汰**（Pick 0.9.1）。
 
