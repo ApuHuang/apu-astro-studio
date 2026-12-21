@@ -42,7 +42,8 @@
      "n_stars": 27,
      "noise": 84.9202,
      "saturated_frac": 0.003,
-     "snr": 168.3379
+     "snr": 168.3379,
+     "trail": null
     },
     {
      "__dataclass__": "FrameMetrics",
@@ -64,7 +65,8 @@
      "n_stars": 27,
      "noise": 85.1703,
      "saturated_frac": 0.0026,
-     "snr": 203.8411
+     "snr": 203.8411,
+     "trail": null
     },
     {
      "__dataclass__": "FrameMetrics",
@@ -86,7 +88,8 @@
      "n_stars": 28,
      "noise": 85.0271,
      "saturated_frac": 0.0027,
-     "snr": 198.1003
+     "snr": 198.1003,
+     "trail": null
     },
     {
      "__dataclass__": "FrameMetrics",
@@ -108,7 +111,8 @@
      "n_stars": 27,
      "noise": 84.6258,
      "saturated_frac": 0.0028,
-     "snr": 211.2251
+     "snr": 211.2251,
+     "trail": null
     },
     {
      "__dataclass__": "FrameMetrics",
@@ -130,7 +134,8 @@
      "n_stars": 27,
      "noise": 84.8675,
      "saturated_frac": 0.0028,
-     "snr": 192.3021
+     "snr": 192.3021,
+     "trail": null
     },
     {
      "__dataclass__": "FrameMetrics",
@@ -152,7 +157,8 @@
      "n_stars": 27,
      "noise": 85.1147,
      "saturated_frac": 0.0026,
-     "snr": 212.2881
+     "snr": 212.2881,
+     "trail": null
     },
     {
      "__dataclass__": "FrameMetrics",
@@ -174,7 +180,8 @@
      "n_stars": 27,
      "noise": 85.0163,
      "saturated_frac": 0.0028,
-     "snr": 138.7414
+     "snr": 138.7414,
+     "trail": null
     },
     {
      "__dataclass__": "FrameMetrics",
@@ -196,7 +203,8 @@
      "n_stars": 24,
      "noise": 138.1309,
      "saturated_frac": 0.0112,
-     "snr": 98.3778
+     "snr": 98.3778,
+     "trail": null
     }
    ]
   ],

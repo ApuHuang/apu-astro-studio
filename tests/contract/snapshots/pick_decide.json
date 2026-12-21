@@ -31,7 +31,8 @@
          "n_stars": 27,
          "noise": 84.92024230957031,
          "saturated_frac": 0.00296875,
-         "snr": 168.33792694884565
+         "snr": 168.33792694884565,
+         "trail": null
         },
         "override": null,
         "reasons": [
@@ -86,7 +87,8 @@
          "n_stars": 27,
          "noise": 85.17027282714844,
          "saturated_frac": 0.0026041666666666665,
-         "snr": 203.84111346343303
+         "snr": 203.84111346343303,
+         "trail": null
         },
         "override": null,
         "reasons": [
@@ -141,7 +143,8 @@
          "n_stars": 28,
          "noise": 85.02713775634766,
          "saturated_frac": 0.00265625,
-         "snr": 198.10027980173854
+         "snr": 198.10027980173854,
+         "trail": null
         },
         "override": null,
         "reasons": [],
@@ -171,7 +174,8 @@
          "n_stars": 27,
          "noise": 84.62577819824219,
          "saturated_frac": 0.0028125,
-         "snr": 211.22506222914208
+         "snr": 211.22506222914208,
+         "trail": null
         },
         "override": null,
         "reasons": [],
@@ -201,7 +205,8 @@
          "n_stars": 27,
          "noise": 84.8675308227539,
          "saturated_frac": 0.0027604166666666667,
-         "snr": 192.30205226525536
+         "snr": 192.30205226525536,
+         "trail": null
         },
         "override": null,
         "reasons": [],
@@ -231,7 +236,8 @@
          "n_stars": 27,
          "noise": 85.11470794677734,
          "saturated_frac": 0.0026041666666666665,
-         "snr": 212.28812901936195
+         "snr": 212.28812901936195,
+         "trail": null
         },
         "override": null,
         "reasons": [],
@@ -261,7 +267,8 @@
          "n_stars": 27,
          "noise": 85.01630401611328,
          "saturated_frac": 0.0028125,
-         "snr": 138.7413654733082
+         "snr": 138.7413654733082,
+         "trail": null
         },
         "override": null,
         "reasons": [
@@ -316,7 +323,8 @@
          "n_stars": 24,
          "noise": 138.13087463378906,
          "saturated_frac": 0.011197916666666667,
-         "snr": 98.37782590420704
+         "snr": 98.37782590420704,
+         "trail": null
         },
         "override": null,
         "reasons": [
@@ -417,7 +425,8 @@
          "n_stars": 27,
          "noise": 84.92024230957031,
          "saturated_frac": 0.00296875,
-         "snr": 168.33792694884565
+         "snr": 168.33792694884565,
+         "trail": null
         },
         "override": null,
         "reasons": [],
@@ -447,7 +456,8 @@
          "n_stars": 27,
          "noise": 85.17027282714844,
          "saturated_frac": 0.0026041666666666665,
-         "snr": 203.84111346343303
+         "snr": 203.84111346343303,
+         "trail": null
         },
         "override": null,
         "reasons": [],
@@ -477,7 +487,8 @@
          "n_stars": 28,
          "noise": 85.02713775634766,
          "saturated_frac": 0.00265625,
-         "snr": 198.10027980173854
+         "snr": 198.10027980173854,
+         "trail": null
         },
         "override": null,
         "reasons": [],
@@ -507,7 +518,8 @@
          "n_stars": 27,
          "noise": 84.62577819824219,
          "saturated_frac": 0.0028125,
-         "snr": 211.22506222914208
+         "snr": 211.22506222914208,
+         "trail": null
         },
         "override": null,
         "reasons": [],
@@ -537,7 +549,8 @@
          "n_stars": 27,
          "noise": 84.8675308227539,
          "saturated_frac": 0.0027604166666666667,
-         "snr": 192.30205226525536
+         "snr": 192.30205226525536,
+         "trail": null
         },
         "override": null,
         "reasons": [],
@@ -567,7 +580,8 @@
          "n_stars": 27,
          "noise": 85.11470794677734,
          "saturated_frac": 0.0026041666666666665,
-         "snr": 212.28812901936195
+         "snr": 212.28812901936195,
+         "trail": null
         },
         "override": null,
         "reasons": [],
@@ -597,7 +611,8 @@
          "n_stars": 27,
          "noise": 85.01630401611328,
          "saturated_frac": 0.0028125,
-         "snr": 138.7413654733082
+         "snr": 138.7413654733082,
+         "trail": null
         },
         "override": null,
         "reasons": [],
@@ -627,7 +642,8 @@
          "n_stars": 24,
          "noise": 138.13087463378906,
          "saturated_frac": 0.011197916666666667,
-         "snr": 98.37782590420704
+         "snr": 98.37782590420704,
+         "trail": null
         },
         "override": null,
         "reasons": [
@@ -728,7 +744,8 @@
          "n_stars": 27,
          "noise": 84.92024230957031,
          "saturated_frac": 0.00296875,
-         "snr": 168.33792694884565
+         "snr": 168.33792694884565,
+         "trail": null
         },
         "override": null,
         "reasons": [],
@@ -758,7 +775,8 @@
          "n_stars": 27,
          "noise": 85.17027282714844,
          "saturated_frac": 0.0026041666666666665,
-         "snr": 203.84111346343303
+         "snr": 203.84111346343303,
+         "trail": null
         },
         "override": null,
         "reasons": [],
@@ -788,7 +806,8 @@
          "n_stars": 28,
          "noise": 85.02713775634766,
          "saturated_frac": 0.00265625,
-         "snr": 198.10027980173854
+         "snr": 198.10027980173854,
+         "trail": null
         },
         "override": null,
         "reasons": [],
@@ -818,7 +837,8 @@
          "n_stars": 27,
          "noise": 84.62577819824219,
          "saturated_frac": 0.0028125,
-         "snr": 211.22506222914208
+         "snr": 211.22506222914208,
+         "trail": null
         },
         "override": null,
         "reasons": [],
@@ -848,7 +868,8 @@
          "n_stars": 27,
          "noise": 84.8675308227539,
          "saturated_frac": 0.0027604166666666667,
-         "snr": 192.30205226525536
+         "snr": 192.30205226525536,
+         "trail": null
         },
         "override": null,
         "reasons": [],
@@ -878,7 +899,8 @@
          "n_stars": 27,
          "noise": 85.11470794677734,
          "saturated_frac": 0.0026041666666666665,
-         "snr": 212.28812901936195
+         "snr": 212.28812901936195,
+         "trail": null
         },
         "override": null,
         "reasons": [],
@@ -908,7 +930,8 @@
          "n_stars": 27,
          "noise": 85.01630401611328,
          "saturated_frac": 0.0028125,
-         "snr": 138.7413654733082
+         "snr": 138.7413654733082,
+         "trail": null
         },
         "override": null,
         "reasons": [],
@@ -938,7 +961,8 @@
          "n_stars": 24,
          "noise": 138.13087463378906,
          "saturated_frac": 0.011197916666666667,
-         "snr": 98.37782590420704
+         "snr": 98.37782590420704,
+         "trail": null
         },
         "override": null,
         "reasons": [

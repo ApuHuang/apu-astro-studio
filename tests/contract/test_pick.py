@@ -181,3 +181,31 @@ def test_settings_and_tr():
         out[lang] = [ptr("gui.status.found", n=3), ptr("gui.preview.closeup"), ptr("summary.no_measurable")]
     set_language("en")
     check("pick_settings_tr", out)
+
+
+def test_measure_falls_back_to_one_process(measured, monkeypatch):
+    """Pick 0.9.2：開不出子行程（防毒擋下）時 measure_files 改成一張一張量並呼叫 on_single；挑片頁靠它在狀態列補一句。"""
+    from astro_light_selector import pipeline
+
+    def blocked(*_a, **_k):
+        raise PermissionError(5, "Access is denied")
+
+    monkeypatch.setattr(pipeline, "ProcessPoolExecutor", blocked)
+    _root, _folder, files, home_of, frames = measured
+    seen = []
+    again = measure_files(files[:2], 2, home_of=home_of, on_single=seen.append)
+    assert len(seen) == 1 and isinstance(seen[0], OSError)
+    assert [f.file for f in again] == [f.file for f in frames[:2]]
+    assert ptr("gui.status.single_process")
+
+
+def test_trail_reject_reason(measured):
+    """Pick 0.9.1：星點拖尾超過上限一律淘汰（不跟同組比），原因 trail_max。
+    （合成的測試星場量不到拖尾、是 None：這裡直接設一個值）"""
+    from astro_light_selector.scoring import DEFAULT_MAX_TRAIL
+    _root, folder, _files, _home_of, frames = measured
+    bad = [FrameMetrics(**{**f.__dict__}) for f in frames]
+    bad[0].trail = DEFAULT_MAX_TRAIL + 1.0
+    sel, _cfg = _selection(bad, folder)
+    d = next(d for d in sel.decisions if d.metrics.file == bad[0].file)
+    assert not d.keep and any(r.code == "trail_max" for r in d.reasons)

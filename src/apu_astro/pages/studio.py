@@ -25,6 +25,7 @@ from .. import icons
 from ..settings import load_settings, save_settings
 from .. import errorlog, perflog
 from ..studio import backend, chain as ch, export, masks, ops, presets, tips
+from ..studio import compose as mix
 from ..studio import tools as tools_mod
 from ..studio.tools import T, Cancelled, RegionOutside
 from ..theme import D
@@ -203,7 +204,7 @@ class StudioPage(Page):
         src = self.chain.source
         if src is None:
             return ""
-        return src.compose["preset"] if src.compose else src.paths[0].stem
+        return mix.label(src.compose) if src.compose else src.paths[0].stem
 
     def is_busy(self) -> bool:
         return self._job is not None or self.loading
@@ -641,54 +642,137 @@ class StudioPage(Page):
         if src.composer is not None and src.compose:
             lay.addWidget(self._build_compose())
 
+    ROLE_NAMES = {"R": T("紅（R）", "Red (R)"), "G": T("綠（G）", "Green (G)"), "B": T("藍（B）", "Blue (B)"),
+                  "L": T("亮度（L）", "Luminance (L)"), "Ha": "Hα", "OIII": "OIII", "SII": "SII",
+                  "other": T("其他", "Other")}
+
     def _build_compose(self) -> PanelGroup:
         src = self.chain.source
         g = self._card(str(T("合成", "Channel combination")), str(T(
-            "幾張單色 master 組成彩色：HOO（Ha→紅、OIII→綠藍）、SHO（SII→紅、Ha→綠、OIII→藍）、RGB。"
-            "每個通道先扣自己的天空、對齊噪聲再組合；強度可以分別調。",
-            "Builds colour from mono masters: HOO, SHO or RGB. Each channel is sky-subtracted and noise-matched; "
-            "strengths can be set per channel.")), key="compose")
-        preset = Var(src.compose["preset"])
-        g.add(Segmented([(p, p) for p in papi.COMPOSE_PRESETS], preset, stretch=True))
-        preset.subscribe(lambda v: self._recompose({"preset": v, "channels": []}), g)
-        choices = [f"{p.name}（{f}）" if f else p.name for p, f in zip(src.paths, src.filters)] + \
-                  [str(T("不使用", "None"))]
-        for i, (role, source, strength) in enumerate(src.compose["channels"]):
-            weights = dict(papi.COMPOSE_PRESETS[src.compose["preset"]])
-            target = "+".join(c for c, wgt in zip("RGB", weights.get(role, (0, 0, 0))) if wgt)
-            g.add(label(f"{role} → {target}", D.label, 9, bold=True), 6)
+            "幾張單色 master 組成彩色。每張選一個角色和顏色；每個通道先扣自己的天空、對齊噪聲再依顏色混進紅綠藍。"
+            "HOO、SHO、RGB、LRGB 是常用的組合，改了角色或顏色就變成「自訂」。"
+            "亮度（L）不混色：RGB 合成好之後，亮度換成 L 與 RGB 亮度依噪聲加權的合成亮度，顏色由 RGB 決定"
+            "（色彩模糊 1 px）；「比重」100% 是噪聲最小的組合，越大越偏向 L。RGB 用 bin2 拍、尺寸只有一半時會自動放大。",
+            "Builds colour from mono masters. Give each file a role and colour; every channel is sky-subtracted and "
+            "noise-matched, then mixed into red, green and blue by its colour. HOO, SHO, RGB and LRGB are shortcuts; "
+            "changing a role or colour makes it Custom. Luminance (L) is not mixed as a colour: after the RGB mix, "
+            "the brightness is replaced by a noise-weighted blend of L and the RGB luminance, colour comes from RGB "
+            "(chroma blurred 1 px). Weight 100% gives the least noise; higher leans on L. Binned (half-size) RGB is "
+            "upsampled automatically.")), key="compose")
+        current = mix.normalize(src.compose)
+        self._compose_shown = _compose_shape(src.compose)
+        options = [(p, p) for p in mix.PRESETS]
+        if current["preset"] == mix.CUSTOM:
+            options.append((mix.CUSTOM, str(T("自訂", "Custom"))))
+        preset = Var(current["preset"])
+        g.add(Segmented(options, preset, stretch=True))
+        preset.subscribe(lambda v: v != mix.CUSTOM and self._recompose(mix.for_preset(v, src.filters)), g)
+        by_source = {c[1]: c for c in current["channels"] if c[1] >= 0}
+        roles = list(mix.ROLES)
+        for i, (path, filt) in enumerate(zip(src.paths, src.filters)):
+            chan = by_source.get(i)
+            g.add(label(filt or path.stem, D.label, 9, bold=True), 6)
+            g.add(label(path.name, D.secondary, 8, wrap=True))
+            row = QWidget()
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(0, 0, 0, 0)
             combo = QComboBox()
-            combo.addItems(choices)
-            combo.setCurrentIndex(source if source >= 0 else len(choices) - 1)
-            combo.activated.connect(lambda idx, k=i: self._compose_channel(k, source=idx if idx < len(src.paths)
-                                                                           else -1))
-            g.add(combo)
-            var = Var(float(strength) * 100)
-            g.add(ParameterSlider(str(T("強度", "Strength")), var, 0, 300, lambda v: f"{v:.0f}%", 5))
-            var.subscribe(lambda v, k=i: self._compose_channel(k, strength=float(v) / 100), g)
+            combo.addItems([str(self.ROLE_NAMES[r]) for r in roles] + [str(T("不使用", "Not used"))])
+            combo.setCurrentIndex(roles.index(chan[0]) if chan and chan[0] in roles else len(roles))
+            combo.activated.connect(lambda idx, k=i: self._compose_file(k, role=roles[idx] if idx < len(roles)
+                                                                        else None))
+            rl.addWidget(combo, 1)
+            if chan and chan[0] != mix.LUMINANCE:
+                swatch = QPushButton()
+                swatch.setFixedSize(44, 24)
+                swatch.setToolTip(str(T("顏色", "Colour")))
+                r_, g_, b_ = (int(round(v * 255)) for v in chan[3])
+                swatch.setStyleSheet(f"background: rgb({r_},{g_},{b_}); border: 1px solid {D.separator}; "
+                                     "border-radius: 4px;")
+                swatch.clicked.connect(lambda _=False, k=i, c=tuple(chan[3]): self._pick_compose_colour(k, c))
+                rl.addWidget(swatch)
+            g.add(row)
+            if chan:
+                var = Var(float(chan[2]) * 100)
+                title = T("比重", "Weight") if chan[0] == mix.LUMINANCE else T("強度", "Strength")
+                g.add(ParameterSlider(str(title), var, 0, 300, lambda v: f"{v:.0f}%", 5))
+                var.subscribe(lambda v, k=i: self._compose_file(k, strength=float(v) / 100), g)
+        shifts = getattr(src.composer, "shifts", None) or {}
+        moved = {k: v for k, v in shifts.items() if v >= 0.1}
+        if moved:
+            g.add(label(str(T("合成前對齊：", "Aligned before mixing: ")) + "、".join(
+                f"{src.filters[k] or src.paths[k].stem} {v:.1f} px" for k, v in moved.items()), D.secondary, 8,
+                wrap=True), 6)
         return g
 
-    def _compose_channel(self, index: int, source: int | None = None, strength: float | None = None) -> None:
-        c = {**self.chain.source.compose, "channels": [list(x) for x in self.chain.source.compose["channels"]]}
-        if source is not None:
-            c["channels"][index][1] = source
-        if strength is not None:
-            c["channels"][index][2] = strength
-        self._recompose(c)
+    def _compose_file(self, index: int, role: str | None | bool = False, strength: float | None = None,
+                      colour: tuple | None = None) -> None:
+        """改第 index 張檔案的角色（None＝不使用）、強度或顏色；組合名稱依結果重新判斷。"""
+        src = self.chain.source
+        # 接著上一次要求的改（還在等、還在算的那次），不然連續改兩項時前一項會被蓋掉
+        target = getattr(self, "_compose_target", None)
+        cur = mix.normalize(target[1] if target and target[0] is src else src.compose)
+        by_source = {c[1]: list(c) for c in cur["channels"] if c[1] >= 0}
+        chan = by_source.get(index)
+        if role is not False:
+            if role is None:
+                by_source.pop(index, None)
+            else:
+                colour_ = list(mix.ROLE_COLOURS[role])
+                by_source[index] = [role, index, chan[2] if chan else 1.0, colour_]
+        elif chan is not None:
+            if strength is not None:
+                chan[2] = strength
+            if colour is not None:
+                chan[3] = list(colour)
+            by_source[index] = chan
+        channels = [by_source[k] for k in sorted(by_source)]
+        name = mix.classify({"channels": channels})
+        if name in mix.PRESETS:
+            # 照組合的角色順序排（HOO／SHO／RGB 才會走 Processing 的算法，跟以前逐位元相同）
+            order = [r for r, _ in mix.PRESET_COLOURS[name]]
+            channels.sort(key=lambda c: order.index(c[0]))
+        self._recompose({"preset": name, "channels": channels})
+
+    def _pick_compose_colour(self, index: int, colour: tuple) -> None:
+        from PySide6.QtGui import QColor
+        from PySide6.QtWidgets import QColorDialog
+        init = QColor.fromRgbF(*[float(v) for v in colour])
+        picked = QColorDialog.getColor(init, self, str(T("通道顏色", "Channel colour")))
+        if picked.isValid():
+            self._compose_file(index, colour=(picked.redF(), picked.greenF(), picked.blueF()))
 
     def _recompose(self, compose: dict) -> None:
         src = self.chain.source
         if src is None or src.composer is None:
             return
-        if not compose.get("channels"):
-            s = papi.ComposeSettings.for_preset(compose["preset"], src.filters)
-            compose = ch.settings_to_dict(s)
+        self._pending_compose = mix.normalize(compose)
+        self._compose_target = (src, self._pending_compose)
+        if not hasattr(self, "_compose_timer"):
+            self._compose_timer = QTimer(self)
+            self._compose_timer.setSingleShot(True)
+            self._compose_timer.timeout.connect(self._run_recompose)
+        self._compose_timer.start(200)      # 拖滑桿時合併成一次（完整解析度重新合成要一兩秒）
+
+    def _run_recompose(self) -> None:
+        src = self.chain.source
+        compose = getattr(self, "_pending_compose", None)
+        if src is None or src.composer is None or compose is None:
+            return
+        self._pending_compose = None
         post = self.bridge.post
         self.set_status(lambda: str(T("重新合成…", "Recombining…")), 0.0)
 
+        lock = self.__dict__.setdefault("_compose_lock", threading.Lock())
+
         def work() -> None:
             try:
-                ch.recompose(src, compose)
+                # 一次只合成一個；排在後面、已經不是最新要求的就跳過（不然先後順序亂掉，留下的是舊的設定）
+                with lock:
+                    target = getattr(self, "_compose_target", None)
+                    if target is not None and target[1] is not compose:
+                        return
+                    ch.recompose(src, compose)
                 post(("recomposed", compose.get("preset")))
             except Exception as exc:  # noqa: BLE001
                 post(("error", -1, str(exc)))
@@ -1359,6 +1443,12 @@ class StudioPage(Page):
         elif kind == "filter":
             self._filter_found(ev[1], ev[2])
         elif kind == "recomposed":
+            # 角色、顏色、組合改了才重建面板（拖強度時不重建，不然滑桿拖到一半不見）
+            src = self.chain.source
+            if (src is not None and self.stage is None and self.current_step() is None
+                    and getattr(self, "_compose_shown", None) != _compose_shape(src.compose)):
+                self._build_inspector()
+            self._fill_steps()                      # 圖層清單最上面的來源標題（組合名稱）
             self.chain.source_changed()
             self.chain.prefetch_spike_angle()
             self.title_changed.emit()
@@ -1807,3 +1897,9 @@ class ExportDialog(QDialog):
 
 
 __all__ = ["StudioPage", "os"]
+
+
+def _compose_shape(compose: dict | None) -> tuple:
+    """合成面板的樣子（組合、每張的角色與顏色）：強度以外的變了就要重建面板。"""
+    c = mix.normalize(compose)
+    return c["preset"], tuple((ch_[0], ch_[1], tuple(ch_[3])) for ch_ in c["channels"])

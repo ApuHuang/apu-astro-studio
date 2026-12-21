@@ -720,11 +720,17 @@ class PickPage(Page):
         self._started = time.monotonic()
         workers = max(1, int(self.workers.get()))
         post, cancel = self.bridge.post, self.cancel
+        self._single_note = False
+
+        def on_single(exc: OSError) -> None:
+            # Pick 0.9.2：開不出子行程（防毒擋下…）改成一張一張量；記進 error.log，量完狀態列補一句
+            errorlog.write("".join(traceback.format_exception(exc)))
+            self._single_note = True
 
         def work() -> None:
             try:
                 frames = measure_files(files, workers, cancel=cancel, home_of=home_of,
-                                       progress=lambda i, n, m: post(("progress", i, n, m)))
+                                       progress=lambda i, n, m: post(("progress", i, n, m)), on_single=on_single)
                 post((kind, frames))
             except Cancelled as stopped:
                 # Pick 0.9：中止前量好的交回來（舊版沒有 partial）；重新量測整批時停止，量好的也留著
@@ -811,12 +817,15 @@ class PickPage(Page):
             return
         self.worker = None
         self.progress = None
+        single = getattr(self, "_single_note", False)
+        self._single_note = False
+        note = (lambda: ptr("gui.status.single_process")) if single else (lambda: "")
         if kind == "watched":
             new = event[1]
             self._merge_frames(new)
             latest = max(new, key=lambda m: (m.date_obs or "", m.file))
             n, name, total = len(new), Path(latest.file).name, len(self.frames)
-            self.set_status(lambda: ptr("gui.status.watch_added", n=n, name=name, total=total))
+            self.set_status(lambda: ptr("gui.status.watch_added", n=n, name=name, total=total) + note())
         elif kind == "measured":
             self.frames = event[1]
             self._apply()
@@ -825,11 +834,11 @@ class PickPage(Page):
             n, errors = len(self.frames), sum(1 for f in self.frames if f.error)
             self.set_status(lambda: ptr("gui.status.done", n=n, m=took)
                             + (ptr("gui.status.done_errors", n=errors) if errors else "")
-                            + ptr("gui.status.done_saved", report=REPORT_NAME))
+                            + ptr("gui.status.done_saved", report=REPORT_NAME) + note())
         elif kind == "added":
             self._merge_frames(event[1])
             n, total = len(event[1]), len(self.frames)
-            self.set_status(lambda: ptr("gui.status.added", n=n, total=total))
+            self.set_status(lambda: ptr("gui.status.added", n=n, total=total) + note())
         elif kind == "cancelled":
             partial = event[1] if len(event) > 1 else []
             if partial:  # 已經量好的留著，之後按「量測新檔案」補完剩下的就好
