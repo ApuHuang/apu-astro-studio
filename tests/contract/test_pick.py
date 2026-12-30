@@ -1,12 +1,18 @@
-"""契約：挑片頁（pages/pick*.py）用到的 APU Pick 函式與常數，用跟挑片頁一樣的呼叫方式。"""
+"""契約：挑片頁（pages/pick*.py）用到的 APU Pick 函式、常數與文字代號，用跟挑片頁一樣的呼叫方式。"""
 
 from __future__ import annotations
 
+import ast
+import re
 import shutil
+import string
+import sys
+import threading
 from pathlib import Path
 
 import numpy as np
 import pytest
+from astro_light_selector import i18n as pick_i18n
 from astro_light_selector import settings as pick_settings
 from astro_light_selector.field import CORNERS, GRID, analyze_frame, combine
 from astro_light_selector.grouping import EXPOSURE_TOLERANCE
@@ -178,7 +184,7 @@ def test_settings_and_tr():
     out = {"merged": {k: s.get(k) for k in ("preview_pane", "group_keys")}}
     for lang in ("zh", "en"):
         set_language(lang)
-        out[lang] = [ptr("gui.status.found", n=3), ptr("gui.preview.closeup"), ptr("summary.no_measurable")]
+        out[lang] = [ptr("gui.status.found", n=3), ptr("summary.no_measurable")]
     set_language("en")
     check("pick_settings_tr", out)
 
@@ -209,3 +215,66 @@ def test_trail_reject_reason(measured):
     sel, _cfg = _selection(bad, folder)
     d = next(d for d in sel.decisions if d.metrics.file == bad[0].file)
     assert not d.keep and any(r.code == "trail_max" for r in d.reasons)
+
+
+def _pick_texts(path: Path) -> tuple[dict[str, int], list[tuple[str, int, set[str]]]]:
+    """一個頁面檔案寫死的 Pick 文字：（所有代號 → 行號，直接呼叫 ptr("代號", …) 的代號、行號、給的參數）。
+    表格裡的代號（例如 COLUMNS）不是直接呼叫，只在第一項；用變數組的（f"gui.pane.{k}"）由下面實際開頁面的測試走過。"""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    names = {a.asname or a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)
+             and n.module == "astro_light_selector.i18n" for a in n.names if a.name == "tr"}
+    families = "|".join(sorted({k.split(".")[0] for k in pick_i18n._CATALOG["zh"]}))
+    code = re.compile(rf"(?:{families})(?:\.[a-z0-9_]+)+")
+    found = {n.value: n.lineno for n in ast.walk(tree)
+             if isinstance(n, ast.Constant) and isinstance(n.value, str) and code.fullmatch(n.value)}
+    calls = [(n.args[0].value, n.lineno, {k.arg for k in n.keywords}) for n in ast.walk(tree)
+             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in names
+             and n.args and isinstance(n.args[0], ast.Constant)]
+    return found, calls
+
+
+@pytest.mark.parametrize("lang", ["zh", "en"])
+def test_texts_used_by_pages(lang):
+    """挑片頁寫死的 Pick 文字代號都要在，文字裡的 {參數} 都要有給。
+    Pick 0.10.0 刪掉 gui.welcome.measuring、gui.welcome.ready 多了 {n}：按「量測」就 KeyError，其他測試看不出來。"""
+    from apu_astro import pages
+    texts, problems, checked = pick_i18n._CATALOG[lang], [], 0
+    for path in sorted(Path(pages.__file__).parent.glob("pick*.py")):
+        found, calls = _pick_texts(path)
+        checked += len(found)
+        problems += [f"{path.name}:{line} Pick 沒有「{key}」" for key, line in found.items() if key not in texts]
+        for key, line, given in calls:
+            need = {name for _, name, _, _ in string.Formatter().parse(texts.get(key, "")) if name}
+            if need - given and None not in given:        # None：用 **kw 給的，看不出有哪些
+                problems.append(f"{path.name}:{line}「{key}」沒給參數 {sorted(need - given)}：{texts[key]}")
+    assert checked > 100                                   # 真的有找到代號，不是空跑
+    assert not problems, "\n".join(problems)
+
+
+def test_measure_button(app, window, measured, tmp_path, monkeypatch):
+    """挑片頁從頭走一次：開資料夾 → 按「量測」→ 量完有結果。過程不能有沒人接的錯誤，提示不能留著沒填的 {參數}。
+    用合成的星場，雲端也會跑（tests/test_pick.py 要有 Pick 的 samples，雲端沒有、會跳過）。"""
+    from apu_astro.pages import pick as page_module
+    from conftest import pump
+    errors: list[str] = []
+    monkeypatch.setattr(sys, "excepthook", lambda kind, value, _tb: errors.append(f"{kind.__name__}: {value}"))
+    for name in ("error", "warn", "info"):                  # 對話框沒人能按，改成記下來
+        monkeypatch.setattr(page_module, name, lambda _parent, text, *_a: errors.append(text))
+    start, real = threading.Event(), page_module.measure_files
+    monkeypatch.setattr(page_module, "measure_files", lambda *a, **k: (start.wait(30), real(*a, **k))[1])
+    work = tmp_path / "lights"
+    shutil.copytree(measured[1], work)
+
+    page = window.page("pick")
+    page.workers.set(1)
+    page.refresh()
+    hints = [page.hero.hint.text()]                         # 還沒開資料夾
+    page.open_folder(work)
+    hints.append(page.hero.hint.text())                     # 開了、還沒量
+    page.measure_btn.click()
+    hints.append(page.hero.hint.text())                     # 量測中（等上面讀到提示才真的開始量）
+    start.set()
+    pump(app, 60, until=lambda: errors or (page.selection is not None and not page.is_busy()))
+    assert not errors
+    assert len(page.selection.decisions) == page.table.rowCount() == len(page.chart.ordered) == 8
+    assert len(set(hints)) == 3 and not any("{" in h for h in hints), hints

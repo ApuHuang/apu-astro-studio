@@ -3,8 +3,7 @@
   [
    "en",
    [
-    "Found 3 FITS files. Click “Measure” to start.",
-    "Close-up ×2 (click the thumbnail to move)",
+    "Found 3 images. Click “Measure” to start.",
     "No frame in this group could be measured; all rejected"
    ]
   ],
@@ -28,8 +27,7 @@
   [
    "zh",
    [
-    "資料夾裡有 3 張 FITS，按「量測」開始",
-    "放大 ×2（點縮圖換位置）",
+    "資料夾裡有 3 張影像，按「量測」開始",
     "這組沒有任何一張能量測，全部淘汰"
    ]
   ]

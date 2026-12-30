@@ -4,10 +4,6 @@
    "field_grid",
    [
     [
-     "Elongation\tCorners aren't noticeably more elongated than the center\n",
-     ""
-    ],
-    [
      "Average of 3 frames; up to 25 stars per cell\n",
      "dim"
     ],
@@ -28,10 +24,6 @@
   [
    "field_quad",
    [
-    [
-     "Elongation\tCorners aren't noticeably more elongated than the center\n",
-     ""
-    ],
     [
      "Average of 3 frames; up to 25 stars per cell\n",
      "dim"

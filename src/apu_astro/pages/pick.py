@@ -1,6 +1,6 @@
 """挑片（APU Pick 的核心）：開資料夾 → 量測 → 調門檻（即時更新）→ 搬移淘汰片／全部還原 → 送去疊圖。
 
-流程、判斷、報表與 APU Pick 完全相同（直接呼叫 astro_light_selector，目前對接 0.9），介面換成 Qt：
+流程、判斷、報表與 APU Pick 完全相同（直接呼叫 astro_light_selector，目前對接 0.10），介面換成 Qt：
 滑桿數字可以直接輸入、清單用鍵盤快速挑片（K 保留、X 淘汰、A 改回自動）、保留片的總曝光、趨勢圖點一下跳到那一張、
 整理檔案（0.6）、清單右邊的資訊與直方圖（0.7）、像場（0.8／0.9，圖在 pick_detail.py）、停止後保留已量的、只量新檔案（0.9）。
 """
@@ -524,8 +524,9 @@ class PickPage(Page):
                                       else ptr("gui.reject_each"))
         else:
             self.reject_label.setText(short_path(str(reject_dir)) if reject_dir else "—")
-        hint = ptr("gui.welcome.measuring") if busy else (ptr("gui.welcome.ready") if has_folder
-                                                         else ptr("gui.welcome.hint"))
+        # 講的是 Studio 的版面（按鈕在右上角），用自己的文字：Pick 的歡迎畫面會改版，0.10.0 就拿掉了其中一句
+        hint = tr("pick.welcome.measuring") if busy else (tr("pick.welcome.ready") if has_folder
+                                                          else tr("pick.welcome.hint"))
         self.hero.set_hint(hint + ("" if has_folder else "\n" + tr("drop.hint")))
         has = self.selection is not None
         self.content.setCurrentIndex(1 if has else 0)
@@ -1108,7 +1109,7 @@ class PickPage(Page):
         cells = int(width / 2)
         cu = pil_to_pixmap(closeup(preview, *self._preview_center, cells, 2))
         self.preview_closeup.setPixmap(cu)
-        self.preview_caption.setText(ptr("gui.preview.closeup"))
+        self.preview_caption.setText(tr("pick.closeup"))    # Pick 0.10 的縮圖可以拖，這裡只能點
 
     # ------------------------------------------------------------------ 資訊、直方圖、像場
 
