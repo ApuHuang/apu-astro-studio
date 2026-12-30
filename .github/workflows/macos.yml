@@ -1,6 +1,6 @@
 # macOS 版：用 GitHub 的 Mac 主機打包（PyInstaller 不能跨平台，Windows 版在作者的 Windows 機打包）。
 # Apple 晶片（arm64）和 Intel（x86_64）各打包一次：裝三個專案的公開版本 → 跑測試 → 打包 → 冒煙測試 → zip。
-# 手動執行（Actions 頁面的 Run workflow，或 gh workflow run macos.yml）；填了 release 就把 zip 加到那個 Release。
+# 手動執行（Actions 頁面的 Run workflow，或 gh workflow run macos.yml）；填了 release 就打包那個標籤、把 zip 加到那個 Release。
 
 name: macOS build
 
@@ -24,8 +24,10 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
+      # 填了 release 就打包那個標籤的程式：不然會打包執行當下那個分支的，跟 Release 上的 Windows 版可能不是同一份
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.release || github.ref }}
           path: apu-astro-studio
       - name: 組件版本（從 packaging/constraints.txt 讀）
         id: ver
