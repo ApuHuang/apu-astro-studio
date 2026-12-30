@@ -137,7 +137,6 @@ def main() -> int:
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     ai.MODEL_STARLESS = Path(a.model)
-    ai._session_starless = None
     cache: dict[str, tuple] = {}
     report = {}
     for name, path, cy, cx in REGIONS:

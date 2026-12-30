@@ -12,11 +12,14 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QHBoxLayout, QStackedWidget, QVBoxLayout, QWidget
 
+from ..i18n import tr
 from ..theme import D
-from ..ui.widgets import Inspector, PanelGroup, side_splitter
+from ..ui.widgets import Inspector, PanelGroup, info, side_splitter
 
 if TYPE_CHECKING:
     from ..window import MainWindow
+
+PROJECT_SUFFIX = ".apuastro"        # 後製的專案檔；放在這裡，外殼不用先載入後製頁就認得
 
 
 class Page(QWidget):
@@ -55,6 +58,18 @@ class Page(QWidget):
     def is_busy(self) -> bool:
         return False
 
+    def can_rebuild(self) -> bool:
+        """現在可以重建介面（換語言）嗎：執行中重建會打斷進度顯示。"""
+        return not self.is_busy()
+
+    def has_work(self) -> bool:
+        """關視窗會丟掉正在做的工作嗎（要先問）。"""
+        return self.is_busy()
+
+    def may_close(self) -> bool:
+        """關視窗前的確認（例如還沒存的步驟）；False＝使用者要留下來。"""
+        return True
+
     def close_page(self) -> None:
         """取消背景工作（視窗關閉前）。"""
 
@@ -68,6 +83,10 @@ class Page(QWidget):
         """其他快捷鍵（save、fit、actual）。"""
 
     # ------------------------------------------------------------------ 共用
+
+    def busy_hint(self) -> None:
+        """這一步正在忙，現在不能做的事：說明原因（以前按了、拖了沒反應，看不出來為什麼）。"""
+        info(self, tr("busy.wait", step=tr(f"step.{self.key}")))
 
     def rebuild(self) -> None:
         if self._ui is not None:

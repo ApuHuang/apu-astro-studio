@@ -27,18 +27,20 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import threading
 import time
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import numpy as np
 from apu_processing import api as papi
 
+from ..settings import write_atomic
+from . import backend, io, masks, ops, wcs
 from . import compose as mix
-from . import io, masks, ops
 from .tools import Cancelled, Ctx, State, get
 from .tools import geometry as tgeometry
 
@@ -47,6 +49,8 @@ INTER_FACTOR = 2          # 互動層＝快速層再縮小幾倍（整數，面�
 INTER_MIN_QUICK = 800     # 快速層長邊不到這麼大就不用互動層（小圖快速層本來就快；縮太小降噪等工具會出錯）
 REGION_PAD = 128          # 預覽區四周多算的寬度（反摺積、降噪、補星點在邊緣要有鄰近的像素）
 REGION_MAX = 2600         # 預覽區最大邊長
+MAX_STATS = 256           # 整張統計最多留幾份（步驟 × 輸入 × 解析度），用得最久以前的先丟
+SMALL = ("quick", "inter")   # 縮小的解析度：佔得少、拖滑桿一直要用，記憶體不夠也不丟
 UI_ONLY = {"view", "brush"}
 
 
@@ -171,6 +175,7 @@ class Source:
     channel_shift: dict = field(default_factory=dict)   # 三色對齊：各色版最大位移（px）
     psf_stars: tuple | None = None       # 開檔時挑好的星 (y, x, 半徑)：反摺積量星點形狀時直接用
     filter_guess: object = None          # locus.FilterGuess：開檔後在背景從色軌方向猜的濾鏡（只用來提示）
+    averaged: list[int] = field(default_factory=list)   # 多張一起開時，第幾張是彩色的（已經平均成單色再合成）
 
     @property
     def color(self) -> bool:
@@ -185,10 +190,11 @@ class Source:
             return f"{mix.label(self.compose)} · " + " + ".join(p.stem for p in self.paths)
         return self.paths[0].name if self.paths else ""
 
-    def to_dict(self) -> dict:
+    def to_dict(self, compose: dict | None = None) -> dict:
+        """compose：剛改好、還沒重新合成完的那個（沒給就用現在的）。"""
+        compose = compose or self.compose
         return {"paths": [str(p) for p in self.paths], "coverages": [str(c) if c else None for c in self.coverages],
-                "compose": (mix.to_legacy(self.compose) if mix.is_legacy(self.compose) else self.compose)
-                if self.compose else None}
+                "compose": (mix.to_legacy(compose) if mix.is_legacy(compose) else compose) if compose else None}
 
 
 def open_source(paths: list[Path], compose: dict | None = None, coverages: list | None = None) -> Source:
@@ -203,28 +209,33 @@ def open_source(paths: list[Path], compose: dict | None = None, coverages: list 
     coverages = list(coverages or [None] * len(paths))
     if len(paths) == 1:
         image, header = io.load_image(paths[0])
+        if header is not None:
+            header = wcs.from_file(header, paths[0], image.shape[-2:], image.shape[-2:])
         src = Source(paths, coverages, None, ops.planes(image), header,
                      [str(header.get("FILTER", "")).strip()] if header is not None else [])
     else:
-        planes, headers = [], []
-        for p in paths:
+        planes, headers, averaged = [], [], []
+        for i, p in enumerate(paths):
             img, h = io.load_image(p)
             if img.ndim != 2:
+                averaged += [i] if img.shape[0] > 1 else []
                 img = img.mean(axis=0)
             planes.append(img)
             headers.append(h)
         names = [p.name for p in paths]
+        first = planes[0].shape
         planes = mix.same_size(planes, names)          # bin2 的 RGB 放大到 L 的尺寸
+        headers[0] = wcs.from_file(headers[0], paths[0], first, planes[0].shape)       # 各張都對齊第一張：座標用它的
         composer = mix.Mixer(planes, names)
         filters = [str(h.get("FILTER", "")).strip() for h in headers]
         settings = mix.normalize(compose) if compose else mix.recommended(filters)
         rgb = composer.compose(settings)
         src = Source(paths, coverages, settings, np.ascontiguousarray(rgb, np.float32),
-                     headers[0], filters, composer)
+                     headers[0], filters, composer, averaged=averaged)
     shape = src.image.shape[-2:]
     fractions = []
     for p, c in zip(paths, coverages):
-        found = Path(c) if c else papi.find_coverage(p)
+        found = Path(c) if c and os.path.isfile(c) else papi.find_coverage(p)
         try:
             f = papi.load_coverage_fraction(found) if found else None
         except (OSError, ValueError):
@@ -271,6 +282,32 @@ def _downsample(p: np.ndarray, f: int) -> np.ndarray:
     return p[:, :h2, :w2].reshape(C, h2 // f, f, w2 // f, f).mean(axis=(2, 4)).astype(np.float32)
 
 
+def default_budget() -> int:
+    """步驟的結果最多佔多少記憶體：電腦記憶體的四成，2～8 GB（以前固定 8 GB，記憶體小的電腦會被用光）。"""
+    gb = 2 ** 30
+    total = backend.physical_memory()
+    return 8 * gb if total is None else int(min(8 * gb, max(2 * gb, 0.4 * total)))
+
+
+def _arrays(obj, depth: int = 0):
+    """obj（陣列、dict、清單、物件）裡的 numpy 陣列，view 算它的本體；算記憶體用。"""
+    if isinstance(obj, np.ndarray):
+        while isinstance(obj.base, np.ndarray):
+            obj = obj.base
+        yield obj
+    elif depth > 5 or obj is None or isinstance(obj, (str, int, float, bool, np.generic, type)):
+        return
+    elif isinstance(obj, dict):
+        for v in list(obj.values()):          # 先複製一份：別的執行緒可能正在往裡面加
+            yield from _arrays(v, depth + 1)
+    elif isinstance(obj, (list, tuple)):
+        if len(obj) <= 64:                    # 很長的清單是星點之類的小東西，不逐個看
+            for v in obj:
+                yield from _arrays(v, depth + 1)
+    elif hasattr(obj, "__dict__") and not callable(obj):
+        yield from _arrays(vars(obj), depth + 1)
+
+
 @dataclass
 class Result:
     state: State
@@ -282,10 +319,10 @@ class Result:
 
 
 class Chain:
-    def __init__(self, memory_budget: int = 8 * 2 ** 30):
+    def __init__(self, memory_budget: int | None = None):
         self.source: Source | None = None
         self.steps: list[Step] = []
-        self.memory_budget = memory_budget
+        self.memory_budget = default_budget() if memory_budget is None else memory_budget
         self._lock = threading.RLock()
         self._cache: OrderedDict[tuple[str, int], tuple[str, State, dict]] = OrderedDict()
         # True：完整解析度（出圖）先讀預覽已經量好的統計，沒有才自己量（統計固定，出圖跟預覽一致）。
@@ -304,6 +341,7 @@ class Chain:
         self._split_ref: dict[tuple[str, str], dict] = {}
         self._full_keys: OrderedDict[str, None] = OrderedDict()    # 完整解析度算過的步驟鍵
         self.source_revision = 0
+        self._fork_rev = -1                                        # fork() 出來的：分出來時的 source_revision
         self.region: tuple[int, int, int, int] | None = None    # 預覽區（來源影像的座標 y0, x0, y1, x1）
         self._source_psf = None                                    # 原圖的星點形狀（反摺積用，量一次）
         self._spike_angle: object = "unset"                        # 原圖的繞射芒方向（去星用，量一次）
@@ -311,6 +349,7 @@ class Chain:
         # 量繞射芒方向（完整解析度約 4 秒）用自己的鎖：不占住 _lock，別的執行緒（介面查快取）不會被卡住；
         # 開檔後先在背景量（prefetch_spike_angle），第一次去星時多半已經量好
         self._spike_lock = threading.Lock()
+        self._psf_lock = threading.Lock()                          # 量星點形狀也是（單色大圖約 4 秒，以前介面跟著停）
 
     # ---------- 設定
 
@@ -371,10 +410,11 @@ class Chain:
             box = self.clamp_region(box)
         with self._lock:
             self.region = box
-            for key in [k for k in self._source_states if k.startswith("region:")]:
-                del self._source_states[key]
-            for key in [k for k in self._cache if k[0].startswith("region:")]:
-                del self._cache[key]
+            # 上一塊的結果全部丟掉（0.6.0 以前只丟一部分，移動預覽區記憶體一直增加）
+            for d, res_at in ((self._source_states, None), (self._cache, 0), (self._layer_cache, 0),
+                              (self._analysis, 1)):
+                for key in [k for k in d if (k if res_at is None else k[res_at]).startswith("region:")]:
+                    del d[key]
 
     def region_res(self) -> str | None:
         return None if self.region is None else "region:" + ",".join(str(v) for v in self.region)
@@ -382,7 +422,7 @@ class Chain:
     def map_to_source(self, box: tuple[float, float, float, float], index: int,
                       steps: list[Step] | None = None) -> tuple[int, int, int, int] | None:
         """第 index 步結果上的框 (y0, x0, y1, x1)（完整尺寸）→ 來源影像上的框（反推前面的裁切與旋轉）。
-        自動裁邊要用快速預覽量到的邊；還沒算過就回傳 None。"""
+        自動裁邊要用量到的邊；還沒算過就回傳 None。"""
         done = self._geometry_ops(index, steps)
         if done is None:
             return None
@@ -402,23 +442,29 @@ class Chain:
             b = tgeometry.box_forward(op, b, cin)
         return b
 
-    def _geometry_ops(self, index: int, steps: list[Step] | None = None) -> list[tuple[tuple, tuple]] | None:
-        """第 0～index 步的裁切與旋轉拆成的基本動作（各自的輸入大小）；自動裁邊用快速預覽量到的邊。"""
+    def _geometry_ops(self, index: int, steps: list[Step] | None = None,
+                      prefer: tuple[str, str] = ("quick", "full")) -> list[tuple[tuple, tuple]] | None:
+        """第 0～index 步的裁切與旋轉拆成的基本動作（各自的輸入大小）；自動裁邊用量到的邊（prefer：先用哪一層量的）。"""
         if self.source is None:
             return None
         steps = steps if steps is not None else self.steps
         canvas = tuple(self.source.image.shape[-2:])
         done: list[tuple[tuple, tuple]] = []
+        in_base: list[str] = []
         for i in range(0, min(index, len(steps) - 1) + 1):
             s = steps[i]
             if not s.enabled or s.kind != "geometry":
                 continue
             edges = None
             if s.params.get("auto_edges"):
-                hit = self._cache.get(("quick", i))
-                if hit is None:
+                # 量到的邊存在整張統計裡（鍵是這一步的輸入）。以前直接拿快速層上一次的結果、沒有檢查是不是目前的參數
+                in_base = in_base or self._key_info(steps)["in_base"]
+                for source in prefer:
+                    edges = (self._stats_get(s.id, in_base[i], source) or {}).get(("edges_full",))
+                    if edges is not None:
+                        break
+                else:
                     return None
-                edges = hit[2].get("edges_full")
             for op in tgeometry.plan(s.params, canvas, edges):
                 done.append((op, canvas))
                 canvas = tgeometry.canvas_after(op, canvas)
@@ -427,6 +473,99 @@ class Chain:
     def snapshot(self) -> list[Step]:
         """背景計算用的步驟副本（介面同時在改參數也不會互相干擾）。"""
         return copy.deepcopy(self.steps)
+
+    # ---------- 出圖用的另一份
+
+    def fork(self) -> Chain:
+        """出圖用的另一份：同一張影像、目前的步驟，算好的結果與統計先帶過去（陣列共用，不多佔記憶體），之後各算各的。
+        出圖要幾十秒：這段時間改參數、放大、換預覽區、改合成、開別張圖，都不會動到它（0.6.0 以前跟預覽共用一份，
+        動一下畫面出圖就被取消、沒有存檔也沒有說）。算完用 adopt() 收回來。在主執行緒呼叫。"""
+        steps = self.snapshot()
+        out = Chain(self.memory_budget)
+        out.steps, out.freeze_stats = steps, self.freeze_stats
+        with self._lock:
+            info = self._key_info(steps)
+            # 完整解析度跟目前參數對不上的（改參數之前算的）兩邊都不留：不然原本的加上出圖新算的，記憶體最多兩倍
+            for key in [k for k, v in self._cache.items()
+                        if k[0] == "full" and (k[1] >= len(steps) or v[0] != info["state"][k[1]])]:
+                del self._cache[key]
+            for key in [k for k, v in self._layer_cache.items() if k[0] == "full" and v[0] not in info["own"]]:
+                del self._layer_cache[key]
+            out.source = copy.copy(self.source)          # 重新合成會換掉 source.image：各拿各的
+            out.source_revision = out._fork_rev = self.source_revision
+            keep = ("quick", "full")
+            out._cache.update((k, v) for k, v in self._cache.items() if k[0] in keep)
+            out._layer_cache.update((k, v) for k, v in self._layer_cache.items() if k[0] in keep)
+            out._analysis.update((k, (v[0], dict(v[1]))) for k, v in self._analysis.items() if k[1] in keep)
+            out._stats.update((k, dict(v)) for k, v in self._stats.items())
+            out._source_states.update((k, v) for k, v in self._source_states.items() if k in keep)
+            out._split_full.update(self._split_full)
+            out._split_ref.update((k, v) for k, v in self._split_ref.items() if k[0] in keep)
+            out._full_keys.update(self._full_keys)
+            out._source_psf = self._source_psf
+            out._spike_angle, out._spike_rev = self._spike_angle, self._spike_rev
+        return out
+
+    def evaluate_export(self, cancel=lambda: False, progress=lambda f, s: None) -> Result:
+        """出圖：目前的步驟全部算到完整解析度。預覽還沒算好就按出圖的話先補算快速層：完整解析度會沿用預覽量的統計
+        （freeze_stats），什麼時候按、中間做了什麼，存出來的都一樣。"""
+        last = len(self.steps) - 1
+        lead = 0.0
+        if self.cached(last, "full") is None and self.cached(last, "quick") is None:
+            lead = 0.1
+            self.evaluate(last, "quick", self.steps, cancel, lambda f, s: progress(f * lead, s))
+        return self.evaluate(last, "full", self.steps, cancel, lambda f, s: progress(lead + f * (1 - lead), s))
+
+    def export_header(self):
+        """出圖用的標頭：天球座標跟著裁切、翻轉、旋轉走（studio/wcs.py）。evaluate_export() 之後呼叫。"""
+        h = self.source.header if self.source is not None else None
+        if h is None:
+            return None
+        return wcs.follow(h, self._geometry_ops(len(self.steps) - 1, prefer=("full", "quick")))
+
+    def adopt(self, other: Chain) -> bool:
+        """把 fork() 那一份算好的收回來，預覽不用再算一次。結果只收跟目前的步驟對得上的（出圖時改過參數，後面幾步就
+        不收）；統計都收（鍵含參數，改回去還用得到）。來源換過（開了別張圖、重新合成）就什麼都不收。
+        回傳：最後一步也收了，畫面可以直接顯示出圖的結果。在主執行緒呼叫。"""
+        steps = self.steps
+        with self._lock:
+            if self.source is None or not steps or not other.source_revision == other._fork_rev == self.source_revision:
+                return False
+            for key, d in other._stats.items():
+                if key[2] == "full" and key in self._stats:
+                    self._stats[key].update(d)
+                else:
+                    self._stats.setdefault(key, d)
+            for key in other._full_keys:
+                self._mark_full(key)
+            if self._source_psf is None:
+                self._source_psf = other._source_psf
+            if other._spike_rev == self.source_revision:
+                self._spike_angle, self._spike_rev = other._spike_angle, other._spike_rev
+            info = self._key_info(steps)
+            for i, step in enumerate(steps):
+                hit = other._split_full.get(step.id)
+                if hit is not None and hit[0] == info["base"][i]:
+                    self._split_full[step.id] = hit
+                    ref = other._split_ref.get(("quick", step.id))
+                    if ref is not None:
+                        self._split_ref[("quick", step.id)] = ref
+                        self._split_ref.pop(("inter", step.id), None)
+                hit = other._layer_cache.get(("full", step.id))
+                if hit is not None and hit[0] == info["own"][i]:
+                    self._layer_cache[("full", step.id)] = hit
+                hit = other._analysis.get((step.id, "full"))
+                if hit is not None and hit[0] == info["in_key"][i]:
+                    self._analysis[(step.id, "full")] = hit
+                hit = other._cache.get(("full", i))
+                if hit is not None and hit[0] == info["state"][i]:
+                    self._cache[("full", i)] = hit
+                    self._cache.move_to_end(("full", i))
+            self._touch_stats(steps, info["in_base"])
+            self._trim_stats()
+            self._evict()
+            hit = self._cache.get(("full", len(steps) - 1))
+            return hit is not None and hit[0] == info["state"][-1]
 
     # ---------- 快取
 
@@ -552,27 +691,37 @@ class Chain:
         return st
 
     def _evict(self) -> None:
-        small = ("quick", "inter")
-        total = sum(st.nbytes() for (res, _i), (_k, st, _v) in self._cache.items() if res not in small)
-        # 單層快取（完整解析度、預覽區）：跟狀態快取共用的陣列不重複算；超過上限先丟它
-        shared = {id(a) for (res, _i), (_k, st, _v) in self._cache.items() if res not in small
-                  for a in st.layers.values()}
-        for key in [k for k in self._layer_cache if k[0] not in small]:
-            arr = self._layer_cache[key][1]
-            if id(arr) not in shared:
-                total += arr.nbytes
-        if total > self.memory_budget:
-            for key in [k for k in self._layer_cache if k[0] not in small]:
-                arr = self._layer_cache.pop(key)[1]
-                if id(arr) not in shared:
-                    total -= arr.nbytes
-        for key in list(self._cache):
+        """超過記憶體上限就丟：單層快取 → 分析的暫存 → 最久沒用的結果（都只丟完整解析度、預覽區的，最新的一份一定留）。
+        各處共用的陣列只算一次；給畫面看的東西、分析的暫存也算（以前沒算，2000 萬像素少算了 0.8 GB）。"""
+        entries: list[tuple[dict, tuple, object]] = [(self._layer_cache, k, v) for k, v in self._layer_cache.items()]
+        entries += [(self._analysis, k, v) for k, v in self._analysis.items()]
+        entries += [(self._cache, k, v) for k, v in self._cache.items()]
+        source = {id(a) for a in _arrays([self.source.image if self.source else None, self._source_states])}
+        uses: dict[int, int] = {}
+        held = []
+        total = 0
+        for _d, _k, v in entries:
+            arrs = {id(a): a.nbytes for a in _arrays(v) if id(a) not in source}
+            held.append(arrs)
+            for i, n in arrs.items():
+                uses[i] = uses.get(i, 0) + 1
+                total += n if uses[i] == 1 else 0
+        for kept in (self._split_full, self._split_ref):
+            for a in _arrays(kept):
+                if id(a) not in uses and id(a) not in source:
+                    uses[id(a)] = 1
+                    total += a.nbytes
+        newest = next(reversed(self._cache), None)
+        for (d, key, _v), arrs in zip(entries, held):
             if total <= self.memory_budget:
-                break
-            if key[0] in small:
+                return
+            res = key[1] if d is self._analysis else key[0]
+            if res in SMALL or (d is self._cache and key == newest):
                 continue
-            total -= self._cache[key][1].nbytes()
-            del self._cache[key]
+            del d[key]
+            for i, n in arrs.items():
+                uses[i] -= 1
+                total -= n if uses[i] == 0 else 0
 
     def cached(self, index: int, res: str, steps: list[Step] | None = None) -> Result | None:
         """不用算就有的結果（介面切換步驟時立刻顯示）。"""
@@ -597,6 +746,7 @@ class Chain:
         with self._lock:
             info = self._key_info(steps, res)
             keys, base, plan = info["state"], info["base"], info["plan"]
+            self._touch_stats(steps[:upto + 1], info["in_base"])
             qkeys = keys if res in ("quick", "inter") else self._keys(steps, "quick")
             start, state, views = -1, self._source_state(res), {}
             for i in range(upto, -1, -1):
@@ -645,7 +795,7 @@ class Chain:
                     prev = self._analysis.get(akey)
                     acache = prev[1] if prev is not None and prev[0] == in_key else {}
                 ctx = Ctx(scale, cancel, lambda f, s, i=i: progress((i + f) / (upto + 1), s), acache, meta, views)
-                if step.kind in ("deconv", "star_split"):
+                if step.kind in ("gradient", "deconv", "star_split"):
                     ctx.frame_ops = self._geometry_ops(i - 1, steps) if i > 0 else []
                 if res == "full":
                     # 完整解析度：自己量（跟 0.1.x 一樣），量到的存起來回灌給預覽；freeze_stats 時先讀預覽量的
@@ -654,7 +804,11 @@ class Chain:
                     if quick_stats:
                         ctx.stats_read = (ctx.stats, quick_stats)
                 else:
-                    ref = None if res == "quick" else self._quick_input(i, qkeys, required=region)
+                    ref = None if res == "quick" else self._quick_input(i, qkeys)
+                    if ref is None and region:
+                        # 後面幾步的快速結果還在、這一步的輸入卻被換掉了（把前面的滑桿拖走又拖回來）：補算
+                        # （以前直接出錯「quick result missing」）
+                        ref = self.evaluate(i - 1, "quick", steps, cancel).state
                     if ref is not None:
                         ctx.ref = ref
                         ctx.ref_scale = float(self.quick_factor())
@@ -662,6 +816,7 @@ class Chain:
                     full_stats = self._stats_get(step.id, in_base, "full")
                     ctx.stats_read = (full_stats,) if full_stats else ()
                 ctx.interactive = res == "inter"
+                ctx.keep_mask = res in SMALL
                 if region:
                     ctx.region = state.region
                 if not any(st.enabled for st in steps[:i]):
@@ -674,6 +829,9 @@ class Chain:
                     state = tool.run(state, step.params, step.layer, step.mask, ctx)
                 except papi.Cancelled as exc:
                     raise Cancelled() from exc
+                except Exception as exc:
+                    exc.step_kind = step.kind           # 給介面說是哪一步出錯
+                    raise
                 timings.append((i, step.kind, time.perf_counter() - t0))
                 with self._lock:
                     self._analysis[akey] = (in_key, acache)
@@ -693,7 +851,7 @@ class Chain:
                     if step.enabled and step.kind == "star_split" and self.source is not None:
                         small = _downsample_state(state, self.quick_factor())
                         self._split_full[step.id] = (base[i], small)
-                        q_in = self._quick_input(i, qkeys, required=False)
+                        q_in = self._quick_input(i, qkeys)
                         holes = views.get("holes")
                         if q_in is not None and holes is not None:
                             holes = _downsample(np.asarray(holes, np.float32)[None], self.quick_factor())[0] > 0
@@ -780,12 +938,17 @@ class Chain:
 
     def source_psf(self):
         """原圖（完整解析度）的星點形狀 3×3 區（psf.PSFGrid），第一次用到時量。"""
-        with self._lock:
-            if self._source_psf is None and self.source is not None:
-                from . import psf
-                img = ops.planes(self.source.image)
-                self._source_psf = psf.measure_grid(img.mean(axis=0), 3, self.source.psf_stars)
-            return self._source_psf
+        with self._psf_lock:
+            with self._lock:
+                src, rev, grid = self.source, self.source_revision, self._source_psf
+            if grid is not None or src is None:
+                return grid
+            from . import psf
+            grid = psf.measure_grid(ops.planes(src.image).mean(axis=0), 3, src.psf_stars)
+            with self._lock:
+                if self.source_revision == rev:     # 量的時候換了來源：這個結果不要
+                    self._source_psf = grid
+            return grid
 
     def source_spike_angle(self):
         """原圖（完整解析度）的繞射芒方向（度）或 None，第一次用到時量（背景正在量的話等它）。"""
@@ -823,17 +986,13 @@ class Chain:
         except Exception:  # noqa: BLE001  背景先量失敗沒關係：去星時會再量一次（那時的錯誤照常回報）
             pass
 
-    def _quick_input(self, index: int, keys: list[str], required: bool = True) -> State | None:
-        """第 index 步在快速預覽的輸入（前一步的結果）。required=False 時還沒算好就回傳 None。"""
+    def _quick_input(self, index: int, keys: list[str]) -> State | None:
+        """第 index 步在快速預覽的輸入（前一步的結果）；還沒算好時 None。"""
         if index == 0:
             return self._source_state("quick")
         with self._lock:
             hit = self._cache.get(("quick", index - 1))
-        if hit is None or hit[0] != keys[index - 1]:
-            if not required:
-                return None
-            raise RuntimeError("quick result missing")
-        return hit[1]
+        return hit[1] if hit is not None and hit[0] == keys[index - 1] else None
 
     def _stats_get(self, step_id: str, in_key: str, source: str) -> dict | None:
         with self._lock:
@@ -846,10 +1005,21 @@ class Chain:
             d = self._stats.get(key)
             if d is None:
                 d = self._stats[key] = {}
-                while len(self._stats) > 256:
-                    self._stats.popitem(last=False)
+                self._trim_stats()
             self._stats.move_to_end(key)
             return d
+
+    def _touch_stats(self, steps: list[Step], in_base: list[str]) -> None:
+        """目前這條鏈用到的統計移到最後面（最晚丟）：拖後面步驟的滑桿會累積很多份，前面幾步的結果有快取、不會再量，
+        以前就從它們開始丟，出圖時完整解析度只好自己量，跟預覽差一點。"""
+        for step, key in zip(steps, in_base):
+            for source in ("quick", "full"):
+                if (step.id, key, source) in self._stats:
+                    self._stats.move_to_end((step.id, key, source))
+
+    def _trim_stats(self) -> None:
+        while len(self._stats) > MAX_STATS:
+            self._stats.popitem(last=False)
 
     def quick_state(self, index: int, steps: list[Step] | None = None) -> State | None:
         """第 index 步在快速層的結果（顯示的自動拉伸參數從這裡量）；還沒算好時 None。"""
@@ -864,10 +1034,16 @@ class Chain:
                 return None
             return hit[1]
 
-    def display(self, result: Result, layer: str = "combined") -> np.ndarray:
+    def full_stretch(self, base: str, layer: str = "combined") -> bool:
+        """這一步（base_key）線性的層，顯示用的自動拉伸參數是不是完整解析度量的了（量到之後快速預覽也改用它，要重轉）。"""
+        with self._lock:
+            return bool(self._disp_memo.get((base, layer, "full")))
+
+    def display(self, result: Result, layer: str = "combined", base: str | None = None) -> np.ndarray:
         """結果的顯示影像。線性的層的自動拉伸參數：完整解析度量自己的（跟 0.1.x 一樣）並記住；
-        快速層、互動層、預覽區用記住的完整解析度參數，還沒有的話用快速層量的。"""
-        key = (self.base_key(result.index), layer)
+        快速層、互動層、預覽區用記住的完整解析度參數，還沒有的話用快速層量的。
+        base：這個結果的 base_key。在背景轉的時候要給（這段時間使用者可能又改了步驟，現在的就不是它的了）。"""
+        key = (base or self.base_key(result.index), layer)
         with self._lock:
             full = self._disp_memo.get(key + ("full",))
             if result.res == "full" and full is None:
@@ -882,13 +1058,14 @@ class Chain:
         ref = None if result.res == "quick" else self.quick_state(result.index)
         return display_of(result.state, layer, ref, quick, full)
 
-    def region_display(self, result: Result, layer: str = "combined") -> tuple[np.ndarray, tuple[int, int]] | None:
+    def region_display(self, result: Result, layer: str = "combined",
+                       disp: np.ndarray | None = None) -> tuple[np.ndarray, tuple[int, int]] | None:
         """預覽區結果的顯示影像（只有使用者框的範圍）與左上角在這一步座標的位置 (x, y)。
-        線性的層用整張的自動拉伸參數，顏色亮度才會跟周圍一樣。"""
+        線性的層用整張的自動拉伸參數，顏色亮度才會跟周圍一樣。disp：display() 已經轉好的話直接用。"""
         reg = result.state.region
         if reg is None:
             return None
-        disp = self.display(result, layer)
+        disp = self.display(result, layer) if disp is None else disp
         by0, bx0 = reg["box"][0], reg["box"][1]
         iy0, ix0, iy1, ix1 = reg["inner"]
         crop = disp[:, iy0 - by0:iy1 - by0, ix0 - bx0:ix1 - bx0]
@@ -903,12 +1080,13 @@ class Chain:
 
     # ---------- 專案檔
 
-    def to_dict(self, meta: dict | None = None) -> dict:
-        """專案檔內容（PROJECT_FORMAT）。meta：介面的設定（預設集、清單的顯示方式）。"""
+    def to_dict(self, meta: dict | None = None, compose: dict | None = None) -> dict:
+        """專案檔內容（PROJECT_FORMAT）。meta：介面的設定（預設集、清單的顯示方式）。
+        compose：剛改好、還沒重新合成完的那個（沒給就用來源現在的）。"""
         src = self.source
-        fmt = PROJECT_FORMAT_COMPOSE if src is not None and src.compose and not mix.is_legacy(src.compose) \
-            else PROJECT_FORMAT
-        return {"format": fmt, "source": src.to_dict() if src else None,
+        compose = compose or (src.compose if src else None)
+        return {"format": PROJECT_FORMAT_COMPOSE if compose and not mix.is_legacy(compose) else PROJECT_FORMAT,
+                "source": src.to_dict(compose) if src else None,
                 "steps": [s.to_dict() for s in self.steps], **(meta or {})}
 
 
@@ -974,8 +1152,9 @@ class ProjectFormatError(ValueError):
     pass
 
 
-def save_project(chain: Chain, path: Path, meta: dict | None = None) -> None:
-    path.write_text(json.dumps(chain.to_dict(meta), ensure_ascii=False, indent=1), encoding="utf-8")
+def save_project(chain: Chain, path: Path, meta: dict | None = None, compose: dict | None = None) -> None:
+    """先寫暫存檔再換名：寫到一半當機、磁碟滿了，原本的專案檔還在。"""
+    write_atomic(path, json.dumps(chain.to_dict(meta, compose), ensure_ascii=False, indent=1))
 
 
 def load_project(path: Path) -> tuple[dict, list[Step], dict]:
@@ -990,3 +1169,35 @@ def load_project(path: Path) -> tuple[dict, list[Step], dict]:
     else:
         meta = {"preset": data.get("preset"), "view": data.get("view", "full")}
     return data.get("source") or {}, steps, meta
+
+
+def _parts(path) -> list[str]:
+    """一段一段的資料夾與檔名（不含磁碟機、根目錄）。Windows 存的專案在 Mac 上也看得懂，反過來也是。"""
+    p = PureWindowsPath(str(path))
+    return list(p.parts[1:] if p.anchor else p.parts)
+
+
+def follow_move(old, moved_from, moved_to: Path) -> Path | None:
+    """moved_from 搬到了 moved_to：old 應該跟著搬到哪裡（資料夾結構照舊；沒有的話看同一個資料夾）。"""
+    a, b, o = _parts(moved_from), list(moved_to.parts), _parts(old)
+    same = 0
+    while same < min(len(a), len(b) - 1) and a[-1 - same].lower() == b[-1 - same].lower():
+        same += 1
+    root = len(a) - same                    # 前面這幾段資料夾換成新的
+    guesses = [Path(*b[:len(b) - same]).joinpath(*o[root:])] if same and o[:root] == a[:root] else []
+    return next((g for g in (*guesses, moved_to.parent / o[-1]) if g != moved_to and g.is_file()), None)
+
+
+def find_sources(old: list[str], project: Path, picked: dict[int, Path] | None = None) -> list[Path | None]:
+    """專案的來源檔現在在哪裡，找不到的是 None。依序看：原本的位置、使用者指定的（picked：第幾張 → 新位置）、
+    跟著指定的那一張搬、專案檔所在的資料夾（整個資料夾一起搬走、換一台電腦）。"""
+    picked = picked or {}
+    out = [picked.get(i) or (Path(p) if os.path.isfile(p) else None) for i, p in enumerate(old)]
+    for i, p in enumerate(old):
+        if out[i] is not None:
+            continue
+        parts = _parts(p)
+        guesses = [follow_move(p, old[j], new) for j, new in picked.items()]
+        guesses += [project.parent.joinpath(*parts[-n:]) for n in range(len(parts), 0, -1)]
+        out[i] = next((g for g in guesses if g is not None and g not in out and os.path.isfile(g)), None)
+    return out

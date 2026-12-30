@@ -125,6 +125,64 @@ def test_custom_preset_dicts_roundtrip():
     assert presets.same_steps(back, steps) and {s.id for s in back}.isdisjoint({s.id for s in steps})
 
 
+def test_custom_preset_leaves_out_what_belongs_to_one_picture():
+    """裁切框、排除筆刷、手畫遮罩是那張圖的座標：套到別張圖不能跟過去（0.6.0 以前 1000×700 的圖會變成 700×500）。"""
+    steps = ch.default_steps(True)
+    by = {s.kind: s for s in steps}
+    by["geometry"].params.update(box=[100, 100, 800, 600], turns=1, flip_h=True)
+    by["gradient"].params.update(exclude=[[300, 300, 80, True]], degree=2, view="model")
+    by["sharpen"].mask.update(mode="brush", strokes=[[200, 200, 50, True]], feather=20.0)
+    saved = presets.steps_to_dicts(steps)
+    assert "300" not in json.dumps(saved) and "800" not in json.dumps(saved)
+    assert by["geometry"].params["box"] and by["sharpen"].mask["strokes"]          # 正在用的那一份不能動到
+    old = [{**s.to_dict()} for s in steps]                                          # 0.6.0 存的：什麼都帶著
+    for items in (saved, old):
+        back = {s.kind: s for s in presets.steps_from_dicts(items)}
+        assert back["geometry"].params == {**by["geometry"].params, "box": None}
+        assert back["gradient"].params == {**by["gradient"].params, "exclude": [], "view": "result"}
+        assert back["sharpen"].mask == {**by["sharpen"].mask, "strokes": []}
+
+
+def test_damaged_presets_are_skipped_not_fatal():
+    good = {"steps": presets.steps_to_dicts(ch.standard_steps(True)), "view": "full"}
+    for bad in (None, 3, {}, {"steps": 5}, {"steps": []}, {"steps": ["x", None, 7]}, {"steps": [{"kind": "stretch", "params": 5}]},
+                {"steps": [{"kind": "from_the_future"}]}):
+        assert not presets.usable(bad)
+        got = presets.template(presets.CUSTOM + "壞", True, None, {"壞": bad})
+        assert presets.same_steps(got, ch.standard_steps(True))                     # 套不上去就用標準
+    half = {"steps": [*good["steps"], {"kind": "from_the_future"}, {"kind": "sharpen", "mask": "x"}]}
+    assert presets.usable(good) and presets.same_steps(presets.steps_from_dicts(half["steps"]), ch.standard_steps(True))
+
+
+def test_page_keeps_presets_it_cannot_read(app, window, tmp_path, monkeypatch):
+    save_settings(studio_presets={"新版的": {"steps": [{"kind": "from_the_future"}]}, "好的":
+                                  {"steps": presets.steps_to_dicts(ch.standard_steps(True)), "view": "full"}})
+    page = _open(app, window, tmp_path, presets.STANDARD)
+    assert list(page._custom_presets()) == ["好的"]
+    page.chain.steps[0].params["box"] = [0, 0, 50, 40]
+    monkeypatch.setattr(page, "_ask_name", lambda: "我的")
+    page._preset_action("save")
+    saved = load_settings()["studio_presets"]
+    assert set(saved) == {"新版的", "好的", "我的"}
+    assert "box" not in saved["我的"]["steps"][0]["params"]
+    assert page.unsaved()                                    # 裁切框沒有存進預設集：關掉前還是要問
+    page.chain.steps[0].params["box"] = None
+    assert not page.unsaved()
+    page._preset_action("delete:我的")
+    assert set(load_settings()["studio_presets"]) == {"新版的", "好的"}
+    save_settings(studio_presets={})
+
+
+def test_painted_mask_without_strokes_says_so():
+    from apu_astro.studio.tools import NOT_PAINTED
+    c = _chain()
+    c.steps = [ch.new_step("stretch", method="stf"), ch.new_step("curves")]
+    c.steps[1].mask["mode"] = "brush"
+    assert c.evaluate(1, "quick").state.warnings == [NOT_PAINTED]
+    c.steps[1].mask["strokes"] = [[50, 50, 30, True]]
+    assert c.evaluate(1, "quick").state.warnings == []
+
+
 def _open(app, window, tmp_path, preset):
     """開影像（一律從標準開始），要別的預設集再從選單選。"""
     save_settings(studio_preset=presets.APU)          # 上次選過阿噗流程：開新影像還是標準
@@ -136,8 +194,7 @@ def _open(app, window, tmp_path, preset):
     pump(app, 30, lambda: page.chain.source is not None and not page.loading)
     assert page.preset == presets.STANDARD
     if preset != presets.STANDARD:
-        page._confirm = lambda text: True
-        page._preset_action("choose:" + preset)
+        page._preset_action("choose:" + preset)      # 還沒改過步驟：直接換，不會問
     last = len(page.chain.steps) - 1
     pump(app, 60, lambda: page.chain.cached(last, "quick") is not None and page._job is None)
     return page
@@ -188,10 +245,10 @@ def test_preset_switch_save_delete(app, window, tmp_path, monkeypatch):
     page = _open(app, window, tmp_path, presets.STANDARD)
     page.chain.steps[1].params["smooth"] = 0.95          # 改過參數：換預設集要先問
     asked = []
-    monkeypatch.setattr(page, "_confirm", lambda text: asked.append(text) or False)
+    monkeypatch.setattr(page, "_ask_unsaved", lambda: asked.append(1))              # 取消
     page._preset_action("choose:" + presets.APU)
     assert asked and page.preset == presets.STANDARD and page.chain.steps[1].params["smooth"] == 0.95
-    monkeypatch.setattr(page, "_confirm", lambda text: True)
+    monkeypatch.setattr(page, "_ask_unsaved", lambda: 1)                            # 不存
     page._preset_action("choose:" + presets.APU)
     assert page.preset == presets.APU and page.view_kind == "full"
     assert presets.same_steps(page.chain.steps, ch.apu_steps(True))
@@ -327,8 +384,8 @@ def test_studio_error_goes_to_error_log(app, window, tmp_path, monkeypatch):
     from apu_astro.pages import studio as studio_mod
     page = _open(app, window, tmp_path, presets.STANDARD)
     shown = []
-    monkeypatch.setattr(studio_mod, "error", lambda _p, text: shown.append(text))
-    page._handle(("error", -1, "Traceback (most recent call last):\nValueError: 測試用的後製錯誤"))
+    monkeypatch.setattr(studio_mod, "error", lambda _p, text, **_kw: shown.append(text))
+    page._handle(("error", -1, ValueError("測試用的後製錯誤"), "Traceback (most recent call last):\nValueError: 測試用的後製錯誤"))
     assert shown and "測試用的後製錯誤" in errorlog.log_path().read_text(encoding="utf-8")
 
 
@@ -364,7 +421,7 @@ def test_layer_list_eye_kinds_and_progress(app, window, tmp_path):
     assert kinds[sharpen] == presets.PREVIEW
     assert "就緒" in panel.status.text()
     panel.set_running(split, 0.5)
-    assert panel.rows[split].badge.text() == "重算 50%"
+    assert panel.rows[split].badge.text() == "50%"
     assert panel.rows[len(steps) - 1].badge.text() == "等待" or (len(steps) - 1) in panel.ready
     panel.set_running(None)
     assert panel.rows[split].badge.text() == "烘焙"
@@ -374,3 +431,42 @@ def test_layer_list_eye_kinds_and_progress(app, window, tmp_path):
     assert not page.chain.steps[stretch].enabled
     if page._job:
         page._job.cancelled.set()
+
+
+def test_star_removal_off_says_so_and_offers_the_way_out(app, window, tmp_path):
+    """關掉去星：清單、階段面板、步驟面板都說「沒有星點層」；改成作用在整張之後就不再提醒。"""
+    from PySide6.QtWidgets import QLabel
+
+    from apu_astro.studio.tools import NO_STARS_LAYER
+    from apu_astro.ui.widgets import Segmented
+    page = _open(app, window, tmp_path, presets.STANDARD)
+    steps = page.chain.steps
+    last = len(steps) - 1
+    split = next(i for i, s in enumerate(steps) if s.kind == "star_split")
+    stars = next(i for i, s in enumerate(steps) if s.kind == "stretch" and s.layer == "stars")
+
+    def settle():
+        pump(app, 60, lambda: page._job is None and not page._quick_timer.isActive()
+             and page.chain.cached(last, "quick") is not None)
+
+    def warned():
+        return any(str(NO_STARS_LAYER) in w.text() for w in page.inspector.widget().findChildren(QLabel))
+
+    page._set_enabled(steps[split], False)
+    settle()
+    page.steps_panel.select_stage(presets.stage_of(steps)[stars])
+    pump(app, 0.2)
+    assert warned() and stars in page.steps_panel.warn
+    page._expand_stage(page.stage)
+    page.steps_panel.select(stars)
+    pump(app, 0.2)
+    assert page.selected == stars and page.stage is None and warned()
+    seg = next(s for s in page.inspector.widget().findChildren(Segmented)
+               if [k for k, _t in s.options] == ["starless", "stars"])
+    seg.var.set("starless")                              # 按「整張」
+    settle()
+    pump(app, 0.3)
+    assert steps[stars].layer == "starless" and stars not in page.steps_panel.warn and not warned()
+    page._set_enabled(steps[split], True)                # 去星打開：回到正常的圖層選擇、沒有提醒
+    settle()
+    assert not page._step_warnings().get(stars)

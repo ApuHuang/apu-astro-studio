@@ -29,18 +29,18 @@ from apu_photons.recipe import RecipeError, load_recipe
 from astropy.io import fits
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction, QColor
-from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QFileDialog, QGridLayout, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QAbstractItemView, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
                                QLineEdit, QMenu, QPlainTextEdit, QPushButton, QSplitter, QStackedLayout,
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from .. import errorlog
 from ..i18n import tr
+from ..settings import choice, number
 from ..theme import D, fonts
 from ..ui.imageview import ImageView
 from ..ui.var import Var
-from ..ui.widgets import (Hero, Inspector, MetricRow, ParameterSlider, ParameterToggle, Segmented, ask_three, ask_yes_no,
-                          button, tip_html,
-                          error, info, label, short_path, warn)
+from ..ui.widgets import (ComboBox, Hero, Inspector, MetricRow, ParameterSlider, ParameterToggle, Segmented, ask_three,
+                          ask_yes_no, button, delayed, tip_html, error, info, label, short_path, warn)
 from ..ui.worker import Bridge, run_thread
 from .base import Page, Views
 
@@ -84,13 +84,18 @@ class StackPage(Page):
     def __init__(self, shell):
         super().__init__(shell)
         st = photons_settings.load_settings()
-        p = st.get("params", {})
+        p = st.get("params") if isinstance(st.get("params"), dict) else {}
         self.files: list[Path] = []
         self.kinds: dict[str, str] = {}
         self.calib_overrides: dict[str, dict] = {}
         self.file_calib: dict[str, dict] = {}
         self.align_output: dict[str, dict] = {}
-        self.filter_aliases: dict[str, str] = dict(st.get("filter_aliases", {}))
+        aliases = st.get("filter_aliases")
+        self.filter_aliases: dict[str, str] = dict(aliases) if isinstance(aliases, dict) else {}
+        self._recipe_name: str | None = None          # 目前用的是哪一份紀錄的設定；None＝使用者自己的
+        self._mine: dict = {}                          # 載入紀錄之前使用者自己的設定（恢復時放回去）
+        self._recipe_token = 0
+        self._reading_recipe = False                   # 背景正在讀紀錄、核對檔案
         self.plan: Project | None = None
         self.plan_warnings: list = []
         self._plan_token = 0
@@ -113,9 +118,9 @@ class StackPage(Page):
         self.view = Var("files")
         self.output_dir = Var("")
         self.target = Var("")
-        self.rejection = Var(p.get("rejection", "winsorized"))
-        self.low = Var(float(p.get("low", 4.0)))
-        self.high = Var(float(p.get("high", 3.0)))
+        self.rejection = Var(choice(p, "rejection", ("winsorized", "sigma", "average", "median"), "winsorized"))
+        self.low = Var(number(p, "low", 4.0, 1.5, 8))
+        self.high = Var(number(p, "high", 3.0, 1.5, 8))
         self.weights = Var(bool(p.get("weights", True)))
         self.local_norm = Var(bool(p.get("local_norm", False)))
         self.dual_band = Var(bool(p.get("dual_band", True)))
@@ -123,10 +128,10 @@ class StackPage(Page):
         self.distortion = Var(bool(p.get("distortion", False)))  # Photons 0.3：對齊時加畸變修正
         self.split_nights = Var(bool(p.get("split_nights", True)))
         self.flat_any_night = Var(bool(p.get("flat_any_night", False)))
-        self.temp_tol = Var(float(p.get("temp_tolerance", 2.0)))
-        self.global_output = {"scale": p.get("scale", "1"), "drizzle": p.get("drizzle", False),
-                              "pixfrac": p.get("pixfrac", 0.9), "fill_holes": p.get("fill_holes", True),
-                              "crop": p.get("crop", True), "min_coverage": p.get("min_coverage", 0.9)}
+        self.temp_tol = Var(number(p, "temp_tolerance", 2.0, 0.5, 10))
+        self.global_output = {"scale": choice(p, "scale", ("0.5", "1", "2"), "1"), "drizzle": p.get("drizzle", False),
+                              "pixfrac": number(p, "pixfrac", 0.9, 0.5, 1), "fill_holes": p.get("fill_holes", True),
+                              "crop": p.get("crop", True), "min_coverage": number(p, "min_coverage", 0.9, 0.5, 1)}
         self.align_target = Var(ALL_ALIGN)
         self.scale = Var(self.global_output["scale"])
         self.drizzle = Var(bool(self.global_output["drizzle"]))
@@ -136,12 +141,12 @@ class StackPage(Page):
         self.min_cov = Var(float(self.global_output["min_coverage"]))
         self.merge = Var(False)
         self.grid = Var("")
-        self.bits = Var(str(p.get("bits", "32")))
+        self.bits = Var("16" if str(p.get("bits", "32")) == "16" else "32")
         self.gpu = Var(bool(p.get("gpu", True)))
-        self.workers = Var(int(p.get("workers", backend.default_workers())))
-        self.memory = Var(int(p.get("memory_gb", 2)))
-        self.preview_n = Var(int(p.get("preview_n", PREVIEW_FRAMES)))
-        self.list_mode = Var(st.get("list_mode", "groups"))
+        self.workers = Var(int(number(p, "workers", backend.default_workers(), 1, 256)))
+        self.memory = Var(int(number(p, "memory_gb", 2, 1, 1024)))
+        self.preview_n = Var(int(number(p, "preview_n", PREVIEW_FRAMES, 1, 100_000)))
+        self.list_mode = Var(choice(st, "list_mode", ("groups", "all"), "groups"))
         self.result_view = Var("drizzle")
         self.result_group = Var(0)
 
@@ -150,8 +155,10 @@ class StackPage(Page):
             var.subscribe(lambda _v: self._params_changed())
         for var in (self.scale, self.drizzle, self.pixfrac, self.fill_holes, self.crop, self.min_cov):
             var.subscribe(lambda _v: self._output_changed())
+        # 拖溫度容許差距時每一格都重新分組的話，會同時開好幾十個讀檔的工作（RAW 每次都要整個讀過）
+        self._plan_timer = delayed(self, 300, self._schedule_plan)
         for var in (self.split_nights, self.flat_any_night, self.temp_tol, self.merge, self.grid):
-            var.subscribe(lambda _v: (self._params_changed(), self._schedule_plan()))
+            var.subscribe(lambda _v: (self._params_changed(), self._plan_timer.start()))
         self.target.subscribe(lambda _v: self.title_changed.emit())
         self.align_target.subscribe(lambda _v: self._load_output_controls())
         self.result_view.subscribe(lambda _v: self._show_preview())
@@ -269,12 +276,12 @@ class StackPage(Page):
         g.setHorizontalSpacing(8)
         self.cal_editor_title = label("", D.secondary, 8.5)
         g.addWidget(self.cal_editor_title, 0, 0, 1, 5)
-        self.cal_combos: dict[str, QComboBox] = {}
+        self.cal_combos: dict[str, ComboBox] = {}
         for i, kind in enumerate(("dark", "bias", "flat", "flat_sub")):
             row, col = 1 + i // 2, (i % 2) * 2
             text = ptr("gui.cal.flat_sub") if kind == "flat_sub" else ptr(f"kind.{kind}")
             g.addWidget(label(text), row, col)
-            cb = QComboBox()
+            cb = ComboBox()
             cb.activated.connect(lambda _i, k=kind: self._cal_combo_selected(k))
             g.addWidget(cb, row, col + 1)
             g.setColumnStretch(col + 1, 1)
@@ -308,7 +315,7 @@ class StackPage(Page):
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(0)
         bar, h = self._toolbar()
-        self.group_combo = QComboBox()
+        self.group_combo = ComboBox()
         self.group_combo.setMinimumWidth(220)
         self.group_combo.activated.connect(lambda i: self.result_group.set(i))
         h.addWidget(self.group_combo)
@@ -349,8 +356,30 @@ class StackPage(Page):
         for w in widgets:
             w.setToolTip(text)
 
+    def _build_recipe_note(self) -> QWidget:
+        """載入疊圖紀錄後：這一輪用的是紀錄裡的設定，不會變成以後的預設。"""
+        card = QFrame()
+        card.setObjectName("RecipeNote")
+        card.setStyleSheet(f"QFrame#RecipeNote {{ background: {D.card}; border: 1px solid {D.beta}; "
+                           "border-radius: 10px; }")
+        v = QVBoxLayout(card)
+        v.setContentsMargins(12, 10, 12, 10)
+        v.setSpacing(8)
+        self.recipe_text = label("", D.label, 8.5, wrap=True)
+        v.addWidget(self.recipe_text)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.mine_btn = button(tr("recipe.restore"), on_click=self._restore_mine)
+        self.keep_btn = button(tr("recipe.keep"), tooltip=tr("recipe.keep.help"), on_click=self._keep_recipe)
+        row.addWidget(self.mine_btn)
+        row.addWidget(self.keep_btn)
+        row.addStretch(1)
+        v.addLayout(row)
+        return card
+
     def _build_inspector(self) -> Inspector:
         ins = Inspector()
+        self.recipe_note = ins.add(self._build_recipe_note())
         g = ins.add(self.group("result", ptr("gui.group.result"), ptr("gui.group.result.info")))
         self.metrics = {key: g.add(MetricRow(ptr(f"gui.metric.{key}")))
                         for key in ("frames", "integrated", "rejected", "outputs", "fwhm", "holes", "elapsed")}
@@ -380,7 +409,7 @@ class StackPage(Page):
         ar = QVBoxLayout(self.align_row)
         ar.setContentsMargins(0, 0, 0, 6)
         ar.addWidget(label(ptr("gui.output.apply_to"), D.secondary, 8.5))
-        self.align_combo = QComboBox()
+        self.align_combo = ComboBox()
         self.align_combo.activated.connect(self._align_combo_selected)
         ar.addWidget(self.align_combo)
         self._tip("apply_to", g.add(self.align_row))
@@ -401,7 +430,7 @@ class StackPage(Page):
         gr = QVBoxLayout(self.grid_row)
         gr.setContentsMargins(0, 0, 0, 4)
         gr.addWidget(label(ptr("gui.output.grid"), D.secondary, 8.5))
-        self.grid_combo = QComboBox()
+        self.grid_combo = ComboBox()
         self.grid_combo.activated.connect(lambda i: self.grid.set(self.grid_combo.itemText(i)))
         gr.addWidget(self.grid_combo)
         self._tip("grid", g.add(self.grid_row))
@@ -412,7 +441,7 @@ class StackPage(Page):
         row.addWidget(bits)
         g.lay.addLayout(row)
         self._tip("bits", bits_label, bits)
-        target_label = g.add(label(ptr("gui.output.target"), D.secondary, 8.5), 8)
+        target_label = g.add(label(ptr("gui.output.target"), D.secondary, 8.5, wrap=True), 8)
         self.target_edit = QLineEdit(self.target.get())
         self._tip("target", target_label, self.target_edit)
         self.target_edit.textChanged.connect(self.target.set)
@@ -466,10 +495,13 @@ class StackPage(Page):
         self.ask_add_files()
 
     def handle_drop(self, paths: list[Path]) -> None:
+        if self.is_busy() or self._reading_recipe:      # 疊到一半換掉設定、檔案的話，畫面跟正在算的就對不起來
+            self.busy_hint()
+            return
         recipes = [p for p in paths if p.name.endswith(".recipe.json")]
         if recipes:
             self._ask_recipe_mode(recipes[0])
-        elif not self.is_busy():
+        else:
             self.add_files(paths)
 
     def shortcut(self, name: str) -> None:
@@ -489,6 +521,7 @@ class StackPage(Page):
         new = [p for p in expand_inputs([Path(x) for x in paths]) if p not in self.files]
         if not new:
             return
+        self._stop_reading()
         if not self.files:
             photons_settings.save_settings(last_dir=str(new[0].parent))
         self.files.extend(new)
@@ -631,7 +664,7 @@ class StackPage(Page):
         combos = {}
         for i, sp in enumerate(spellings, start=2):
             g.addWidget(label(sp), i, 0)
-            cb = QComboBox()
+            cb = ComboBox()
             cb.setEditable(True)
             cb.addItems([auto] + sorted(names))
             cb.setCurrentText(self.filter_aliases.get(sp, auto))
@@ -646,7 +679,8 @@ class StackPage(Page):
             if v and v != auto and v != sp:
                 aliases[sp] = v
         self.filter_aliases = aliases
-        photons_settings.save_settings(filter_aliases=aliases)  # 記住：下次相同名稱自動套用
+        if self._recipe_name is None:                    # 用紀錄的設定時只改這一次，不蓋掉使用者自己的
+            photons_settings.save_settings(filter_aliases=aliases)  # 記住：下次相同名稱自動套用
         self.result = None
         self._schedule_plan()
 
@@ -669,7 +703,7 @@ class StackPage(Page):
             allowed = SUB_KINDS if kind == "flat_sub" else (kind,)
             ids = [sid for sid, cs in sets.items() if cs.kind in allowed]
             g.addWidget(label(ptr("gui.cal.flat_sub") if kind == "flat_sub" else ptr(f"kind.{kind}")), i, 0)
-            cb = QComboBox()
+            cb = ComboBox()
             cb.addItems([auto, none] + ids)
             cb.setMinimumWidth(320)
             value = same.get(kind, "auto")
@@ -706,6 +740,7 @@ class StackPage(Page):
 
     def _schedule_plan(self) -> None:
         """檔案或分組設定改了：在背景重新分類、分組、配對（RAW 要讀整個檔案才有 header）。"""
+        self._plan_timer.stop()
         self._plan_token += 1
         token = self._plan_token
         if not self.files:
@@ -811,19 +846,24 @@ class StackPage(Page):
             file_calib=json.loads(json.dumps(self.file_calib)), grid_train=grid, align_output=align_output,
             clamp=bool(self.clamp.get()), distortion=bool(self.distortion.get()))
 
+    def _params(self) -> dict:
+        """處理參數（疊圖紀錄裡有的那些），名稱照 Photons 設定檔的 params。"""
+        return {"clamp": bool(self.clamp.get()), "distortion": bool(self.distortion.get()),
+                "rejection": self.rejection.get(), "low": float(self.low.get()), "high": float(self.high.get()),
+                "weights": bool(self.weights.get()), "local_norm": bool(self.local_norm.get()),
+                "dual_band": bool(self.dual_band.get()), "split_nights": bool(self.split_nights.get()),
+                "flat_any_night": bool(self.flat_any_night.get()), "temp_tolerance": float(self.temp_tol.get()),
+                **self.global_output, "bits": self.bits.get()}
+
     def _params_changed(self) -> None:
         self._update_output_rules()
+        values = {"gpu": bool(self.gpu.get()), "workers": int(self.workers.get()),
+                  "memory_gb": int(self.memory.get()), "preview_n": int(self.preview_n.get())}
+        if self._recipe_name is None:                    # 用紀錄的設定時，處理參數不存成以後的預設
+            values |= self._params()
         # params 是整包覆寫的：先帶著原本的內容，獨立版存了、這裡不認識的參數才不會被洗掉
-        photons_settings.save_settings(params={
-            **(photons_settings.load_settings().get("params") or {}),
-            "clamp": bool(self.clamp.get()), "distortion": bool(self.distortion.get()),
-            "rejection": self.rejection.get(), "low": float(self.low.get()), "high": float(self.high.get()),
-            "weights": bool(self.weights.get()), "local_norm": bool(self.local_norm.get()),
-            "dual_band": bool(self.dual_band.get()), "split_nights": bool(self.split_nights.get()),
-            "flat_any_night": bool(self.flat_any_night.get()), "temp_tolerance": float(self.temp_tol.get()),
-            **dict(self.global_output), "bits": self.bits.get(), "gpu": bool(self.gpu.get()),
-            "workers": int(self.workers.get()), "memory_gb": int(self.memory.get()),
-            "preview_n": int(self.preview_n.get())})
+        old = photons_settings.load_settings().get("params")
+        photons_settings.save_settings(params={**(old if isinstance(old, dict) else {}), **values})
 
     def _output_values(self) -> dict:
         return {"scale": self.scale.get(), "drizzle": bool(self.drizzle.get()), "pixfrac": float(self.pixfrac.get()),
@@ -894,16 +934,85 @@ class StackPage(Page):
             self._ask_recipe_mode(Path(path))
 
     def _ask_recipe_mode(self, path: Path) -> None:
-        choice = ask_three(self, ptr("gui.recipe.ask"), [tr("btn.yes"), tr("btn.no"), tr("btn.cancel")])
-        if choice is not None:
-            self.load_recipe_file(path, reproduce=choice == 0)
+        picked = ask_three(self, ptr("gui.recipe.ask"), [tr("btn.yes"), tr("btn.no"), tr("btn.cancel")])
+        if picked is not None:
+            self._read_recipe(path, reproduce=picked == 0)
+
+    def _read_recipe(self, path: Path, reproduce: bool) -> None:
+        """在背景讀紀錄：「完全重現」要核對每個檔案的內容（重開程式後第一次全部都要讀過，幾百張要好一會兒）。"""
+        self._recipe_token += 1
+        token, base, post = self._recipe_token, self.settings(), self.bridge.post
+        self._reading_recipe = True
+        self.set_status(lambda: tr("recipe.reading", name=path.name))
+        self.refresh()
+
+        def work() -> None:
+            try:
+                post(("recipe", token, path, reproduce, load_recipe(path, reproduce=reproduce, base=base), ""))
+            except RecipeError as exc:
+                post(("recipe", token, path, reproduce, None, str(exc)))
+            except Exception as exc:  # noqa: BLE001  （內容怪怪的紀錄）
+                errorlog.write(f"讀疊圖紀錄 {path}：\n{traceback.format_exc()}")
+                post(("recipe", token, path, reproduce, None, str(exc) or type(exc).__name__))
+
+        run_thread(work, "photons-recipe")
+
+    def _stop_reading(self) -> None:
+        """不等紀錄讀完了（按停止、又加了別的檔案）；背景那邊讀完也不理它。"""
+        if self._reading_recipe:
+            self._recipe_token += 1
+            self._reading_recipe = False
+            self.set_status(lambda: ptr("gui.status.cancelled"))
+            self.refresh()
+
+    def _use_recipe(self, name: str) -> None:
+        """接下來用紀錄的設定：先記住使用者自己的（連續載入好幾份時，記的是最早那一份）。"""
+        if self._recipe_name is None:
+            self._mine = {"params": self._params(), "filter_aliases": dict(self.filter_aliases),
+                          "align_output": {k: dict(v) for k, v in self.align_output.items()}}
+        self._recipe_name = name
+
+    def _restore_mine(self) -> None:
+        """「恢復我的設定」：處理參數、濾鏡名稱改回載入紀錄之前的；檔案與校正配對不動。"""
+        if self._recipe_name is None or self.is_busy():
+            return
+        p = self._mine["params"]
+        for key in ("rejection", "low", "high", "weights", "local_norm", "dual_band", "split_nights",
+                    "flat_any_night", "bits", "clamp", "distortion"):
+            getattr(self, key).set(p[key])
+        self.temp_tol.set(p["temp_tolerance"])
+        self.global_output = {k: p[k] for k in self.global_output}
+        self.align_output = self._mine["align_output"]
+        self.filter_aliases = self._mine["filter_aliases"]
+        self._leave_recipe()
+
+    def _keep_recipe(self) -> None:
+        """「以後都用這組」：紀錄的設定存成預設；自己取的濾鏡名稱留著，加上紀錄裡的。"""
+        if self._recipe_name is None:
+            return
+        self.filter_aliases = {**self._mine["filter_aliases"], **self.filter_aliases}
+        photons_settings.save_settings(filter_aliases=self.filter_aliases)
+        self._leave_recipe()
+
+    def _leave_recipe(self) -> None:
+        self._recipe_name, self._mine = None, {}
+        self.align_target.set(ALL_ALIGN)
+        self._load_output_controls()
+        self._params_changed()
+        self._schedule_plan()
+        self.refresh()
 
     def load_recipe_file(self, path: Path, reproduce: bool) -> list[str]:
+        """讀紀錄並套用（等它讀完；介面用 _read_recipe 在背景讀）。"""
         try:
             rec = load_recipe(path, reproduce=reproduce, base=self.settings())
         except RecipeError as exc:
             error(self, str(exc))
             return []
+        return self._apply_recipe(path, rec, reproduce)
+
+    def _apply_recipe(self, path: Path, rec, reproduce: bool) -> list[str]:
+        self._use_recipe(path.name)
         s = rec.settings
         self.rejection.set(s.rejection)
         self.low.set(float(s.low))
@@ -959,14 +1068,16 @@ class StackPage(Page):
         self.bridge.post(("gpu", be.device if be.gpu else None))
 
     def _stack_or_stop(self) -> None:
-        if self.is_busy():
+        if self._reading_recipe:
+            self._stop_reading()
+        elif self.is_busy():
             self.cancel.set()
             self.set_status(lambda: ptr("gui.status.stopping"))
         else:
             self._start(trial=False)
 
     def _start(self, trial: bool) -> None:
-        if self.is_busy() or not self.files:
+        if self.is_busy() or self._reading_recipe or not self.files:
             return
         if not self.output_dir.get():
             self._choose_output()
@@ -1023,6 +1134,17 @@ class StackPage(Page):
                 self.set_status(lambda: ptr("gui.status.start"))
             self.refresh()
             self.title_changed.emit()
+        elif kind == "recipe":
+            _, token, path, reproduce, rec, message = event
+            if token != self._recipe_token:
+                return
+            self._reading_recipe = False
+            self.set_status(lambda: ptr("gui.status.start"))
+            if rec is None:
+                self.refresh()
+                error(self, message)
+            else:
+                self._apply_recipe(path, rec, reproduce)
         elif kind == "progress":
             _, stage, done, total = event
             if self._stage is None or self._stage[0] != stage:
@@ -1055,7 +1177,7 @@ class StackPage(Page):
             message = event[1]
             self.set_status(lambda: ptr("gui.status.error", message=message), None)
             self.refresh()
-            error(self, message)
+            error(self, message, details=event[2])
         elif kind == "image":
             _, token, path, display = event
             if token == self._image_token:
@@ -1107,7 +1229,12 @@ class StackPage(Page):
             pass
 
     def refresh(self) -> None:
-        busy = self.is_busy()
+        busy = self.is_busy() or self._reading_recipe
+        self.recipe_note.setVisible(self._recipe_name is not None)
+        if self._recipe_name is not None:
+            self.recipe_text.setText(tr("recipe.note", name=short_path(self._recipe_name, 48)))
+            self.mine_btn.setEnabled(not busy)
+            self.keep_btn.setEnabled(not busy)
         self.stack_btn.setText(ptr("gui.btn.stop") if busy else ptr("gui.btn.stack"))
         ready = bool(self.plan is not None and self.plan.lights and not self._planning)
         self.stack_btn.setEnabled(ready or busy)

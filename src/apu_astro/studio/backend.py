@@ -1,11 +1,15 @@
 """運算後端：有 NVIDIA 顯示卡（CuPy）就用 GPU 做最重的部分（反摺積的模糊、大範圍卷積），沒有就用 CPU（SciPy）。
 
 只包最常用的幾個函式；呼叫端拿 numpy 陣列進、numpy 陣列出，不用管資料在哪裡。
+顯示卡算到一半不行（別的程式占著記憶體、驅動重啟）也不用管：prefer_gpu 會改用 CPU 重算那一段。
 """
 
 from __future__ import annotations
 
+import os
+import sys
 import threading
+from collections.abc import Callable
 
 import numpy as np
 from scipy import ndimage
@@ -14,6 +18,7 @@ _lock = threading.Lock()
 _cupy = None
 _checked = False
 enabled = True          # 介面上的「使用 GPU」開關
+on_fallback: Callable[[str], None] | None = None   # 改用 CPU 時通知介面："memory" 記憶體不夠、"error" 出錯（之後都用 CPU）
 
 
 def gpu():
@@ -32,6 +37,66 @@ def gpu():
             except Exception:  # noqa: BLE001  沒有 GPU、驅動或 CUDA：用 CPU
                 _cupy = None
     return _cupy
+
+
+def fell_back(kind: str) -> None:
+    if on_fallback is not None:
+        on_fallback(kind)
+
+
+def free() -> None:
+    """放掉 CuPy 留著沒用的顯示卡記憶體（它用完不還，留著下次用）。"""
+    if _cupy is not None:
+        try:
+            _cupy.get_default_memory_pool().free_all_blocks()
+            _cupy.get_default_pinned_memory_pool().free_all_blocks()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def prefer_gpu(run: Callable, worth: bool = True):
+    """run(cp)：cp 是 CuPy 就用顯示卡算，None 就用 CPU 算；回傳它的結果。
+    顯示卡記憶體不夠：清掉自己留著的再試一次，還是不行這一次改用 CPU（0.6.0 以前整個失敗，跳一大段錯誤訊息）。
+    其他錯誤（驅動重啟、編譯不了）：這次開啟期間都改用 CPU。worth＝False：太小，不值得搬到顯示卡。"""
+    global _cupy
+    cp = gpu() if worth else None
+    if cp is None:
+        return run(None)
+    memory = True
+    for again in (True, False):
+        try:
+            return run(cp)
+        except Exception as exc:  # noqa: BLE001
+            if type(exc).__module__.split(".")[0] not in ("cupy", "cupyx", "cupy_backends") and \
+                    not isinstance(exc, ImportError):
+                raise                       # 不是顯示卡的問題（取消、真的算錯）
+            memory = isinstance(exc, MemoryError) or "out of memory" in str(exc).lower()
+        free()                              # 出了 except 才清：出錯那次的陣列要等例外放掉才還得回去
+        if not (memory and again):
+            break
+    if not memory:
+        with _lock:
+            _cupy = None
+    fell_back("memory" if memory else "error")
+    return run(None)
+
+
+def physical_memory() -> int | None:
+    """電腦的記憶體大小（位元組）；讀不到時 None。"""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            class Status(ctypes.Structure):
+                _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + \
+                           [(n, ctypes.c_ulonglong) for n in ("total", "avail", "total_page", "avail_page",
+                                                              "total_virtual", "avail_virtual", "avail_extended")]
+            st = Status()
+            st.length = ctypes.sizeof(Status)
+            return int(st.total) if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)) else None
+        return int(os.sysconf("SC_PHYS_PAGES")) * int(os.sysconf("SC_PAGE_SIZE"))
+    except Exception:  # noqa: BLE001  （讀不到就用預設的上限）
+        return None
 
 
 def device_name() -> str | None:
@@ -138,16 +203,22 @@ def gaussian(img: np.ndarray, sigma: float) -> np.ndarray:
     """2D 高斯模糊（單一平面）。"""
     if sigma <= 0:
         return img
-    cp = gpu()
-    if cp is not None and img.size > 1_000_000:
+
+    def run(cp):
+        if cp is None:
+            return ndimage.gaussian_filter(img.astype(np.float32, copy=False), sigma, mode="reflect", truncate=3.5)
         x = cp.asarray(np.ascontiguousarray(img, np.float32))
         return cp.asnumpy(_gpu_gaussian(cp, x, sigma))
-    return ndimage.gaussian_filter(img.astype(np.float32, copy=False), sigma, mode="reflect", truncate=3.5)
+
+    return prefer_gpu(run, img.size > 1_000_000)
 
 
 def richardson_lucy(L: np.ndarray, sigma: float, iterations: int, cancel=lambda: False) -> np.ndarray:
     """高斯 PSF 的 Richardson–Lucy 反摺積（輸入要是正值）。GPU 時整個迴圈留在顯示卡上。"""
-    cp = gpu()
+    return prefer_gpu(lambda cp: _richardson_lucy(cp, L, sigma, iterations, cancel))
+
+
+def _richardson_lucy(cp, L: np.ndarray, sigma: float, iterations: int, cancel) -> np.ndarray:
     if cp is not None:
         x = cp.asarray(np.ascontiguousarray(L, np.float32))
         w_dev = cp.asarray(_weights(sigma))
@@ -195,10 +266,14 @@ def richardson_lucy_kernel(L: np.ndarray, kernel: np.ndarray, iterations: int, v
     """任意點對稱核的 Richardson–Lucy（輸入要是正值）。valid＝False 的像素（飽和星核）當成未知：
     不拿來比對（不然演算法會想把被截平的頂「還原」，在周圍振盪出甜甜圈），估計值由周圍決定。
     est ← est · Kᵀ(m·x／K·est) ／ Kᵀm"""
+    return prefer_gpu(lambda cp: _richardson_lucy_kernel(cp, L, kernel, iterations, valid, cancel))
+
+
+def _richardson_lucy_kernel(cp, L: np.ndarray, kernel: np.ndarray, iterations: int, valid: np.ndarray | None,
+                            cancel) -> np.ndarray:
     k = np.ascontiguousarray(kernel, np.float32)
     r = k.shape[0] // 2
     m = None if valid is None else valid.astype(np.float32)
-    cp = gpu()
     if cp is not None:
         x = cp.asarray(np.ascontiguousarray(L, np.float32))
         k_dev = cp.asarray(k)
@@ -280,7 +355,10 @@ def harmonic_fill(planes: np.ndarray, mask: np.ndarray, cancel=lambda: None) -> 
     cancel：每一層呼叫一次（丟出例外就中斷）。"""
     if not mask.any():
         return planes.copy()
-    cp = gpu()
+    return prefer_gpu(lambda cp: _harmonic_fill(cp, planes, mask, cancel))
+
+
+def _harmonic_fill(cp, planes: np.ndarray, mask: np.ndarray, cancel) -> np.ndarray:
     xp = cp if cp is not None else np
     out = np.empty_like(planes, dtype=np.float32)
     km = xp.asarray(~mask)

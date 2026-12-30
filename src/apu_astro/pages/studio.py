@@ -8,39 +8,42 @@
 
 from __future__ import annotations
 
+import errno
+import json
 import os
 import threading
 import time
 import traceback
-from pathlib import Path
+import weakref
+from dataclasses import replace
+from pathlib import Path, PureWindowsPath
 
 import numpy as np
 from apu_processing import api as papi
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import (QComboBox, QDialog, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout, QInputDialog,
-                               QLineEdit, QMenu, QMessageBox, QPushButton, QScrollArea, QStackedWidget, QVBoxLayout,
-                               QWidget)
+from PySide6.QtWidgets import (QDialog, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout, QInputDialog, QLineEdit,
+                               QMenu, QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget)
 
-from .. import icons
+from .. import errorlog, icons, perflog
+from ..i18n import bracket, get_language, listed
 from ..settings import load_settings, save_settings
-from .. import errorlog, perflog
 from ..studio import backend, chain as ch, export, masks, ops, presets, tips
 from ..studio import compose as mix
 from ..studio import tools as tools_mod
 from ..studio.tools import T, Cancelled, RegionOutside
+from ..studio.tools import color as tcolor
 from ..theme import D
 from ..ui.colorwheel import WheelBox
 from ..ui.curves import CurveEditor
 from ..ui.histogram import Histogram
-from ..ui.imageview import ImageView
+from ..ui.imageview import PREVIEW_LONG_SIDE, ImageView, area_downsample
 from ..ui.var import Var
-from ..ui.widgets import (Hero, InfoButton, side_splitter, MetricRow, PanelGroup, ParameterSlider, ParameterToggle, Segmented,
-                          button, delayed, error, hline, label, tip_html)
+from ..ui.widgets import (ComboBox, Hero, InfoButton, side_splitter, MetricRow, PanelGroup, ParameterSlider,
+                          ParameterToggle, Segmented, ask_three, button, delayed, error, hline, label, tip_html)
 from ..ui.worker import Bridge, run_thread
-from .base import Page
+from .base import PROJECT_SUFFIX, Page
 from .studio_steps import StepPanel
 
-PROJECT_SUFFIX = ".apuastro"
 THROTTLE_MS = 90            # 拖曳中互動層最快多久更新一次
 RELEASE_MS = 180            # 停止操作多久算「放手」（改用快速層）
 FULL_IDLE_MS = 2000         # 停手多久才在背景算完整解析度（算的時候跟介面搶 CPU／顯示卡；以前 650 ms）
@@ -49,7 +52,10 @@ AUTO_REGION_MOVE = 0.1      # 自動預覽區：框移動超過邊長的這個�
 AUTO_REGION_PART = 0.6      # 而且只看得到整張的一部分（小影像整張都看得到時算完整解析度就好）
 RES_LABEL = {"inter": T("互動", "Live"), "quick": T("預覽", "Preview"), "full": T("完整", "Full"),
              "region": T("預覽區", "Area")}
-OPEN_FILTER = "影像 Images (*.xisf *.fit *.fits *.fts *.tif *.tiff *.png *.recipe.json *.apuastro);;* (*)"
+_IMAGES = "*.xisf *.fit *.fits *.fts *.tif *.tiff *.png"
+OPEN_FILTER = T(f"影像、疊圖紀錄、專案 ({_IMAGES} *.recipe.json *.apuastro);;* (*)",
+                f"Images, recipes and projects ({_IMAGES} *.recipe.json *.apuastro);;* (*)")
+IMAGE_FILTER = T(f"影像 ({_IMAGES});;* (*)", f"Images ({_IMAGES});;* (*)")
 MASK_MODES = [("all", T("整張", "Whole image")), ("bright", T("亮部", "Bright areas")), ("dark", T("暗部", "Dark areas")),
               ("range", T("亮度範圍", "Brightness range")), ("stars", T("星點", "Stars")),
               ("nostars", T("星點以外", "Everything but stars")), ("color", T("顏色範圍", "Colour range")),
@@ -57,26 +63,72 @@ MASK_MODES = [("all", T("整張", "Whole image")), ("bright", T("亮部", "Brigh
 
 
 class _Job:
-    def __init__(self, gen: int, index: int, res: str):
-        self.gen, self.index, self.res = gen, index, res
+    """一次預覽（互動、快速、完整、預覽區）：新的一來，舊的就取消。quiet：不改狀態列的文字。"""
+
+    def __init__(self, gen: int, index: int, res: str, quiet: bool = False):
+        self.gen, self.index, self.res, self.quiet = gen, index, res, quiet
         self.cancelled = threading.Event()
+
+
+class _ExportJob:
+    """一次出圖：用自己的步驟鏈（Chain.fork），跟預覽各算各的、互不取消。"""
+
+    def __init__(self, path: Path, opts: export.ExportOptions, chain: ch.Chain):
+        self.path, self.opts, self.chain = path, opts, chain
+        self.cancelled = threading.Event()
+        self.frac = 0.0
+        self.started = time.time()
+
+
+class _Display:
+    """一份轉好的畫面：拉伸好的影像（image）、縮小顯示用的縮圖與倍率（preview，預覽區的不用）。從哪幾個陣列轉的
+    只留弱參照，不會留住已經用不到的結果。在背景做的話 base 要先在主執行緒拿好（見 Chain.display）。"""
+
+    def __init__(self, chain: ch.Chain, r: ch.Result, layer: str, base: str | None = None):
+        base = base or chain.base_key(r.index)
+        self.layer = layer
+        self.sources = [weakref.ref(a) for a in r.state.layers.values()]
+        full_stretch = chain.full_stretch(base, layer)
+        self.image = np.ascontiguousarray(chain.display(r, layer, base), np.float32)
+        self.preview = None if r.state.region is not None else area_downsample(self.image, PREVIEW_LONG_SIDE)
+        self.full_stretch = chain.full_stretch(base, layer) if r.res == "full" else full_stretch
+
+    def alive(self) -> bool:
+        """結果還在（還可能再看到）；結果丟掉了、重算過了，這份就用不到了。"""
+        return all(s() is not None for s in self.sources)
+
+    def fits(self, chain: ch.Chain, r: ch.Result, layer: str) -> bool:
+        """這份就是結果 r 的畫面（不用重轉）。"""
+        now = list(r.state.layers.values())
+        return (layer == self.layer and len(now) == len(self.sources) and
+                all(s() is a for s, a in zip(self.sources, now)) and
+                self.full_stretch == chain.full_stretch(chain.base_key(r.index), layer))
+
+
+def _heavy(r: ch.Result) -> bool:
+    """轉成畫面要一段時間的（完整解析度的大圖）：在背景轉。快速層最多 1800×1800。"""
+    h, w = next(iter(r.state.layers.values())).shape[-2:]
+    return h * w > 4_000_000
 
 
 class StudioPage(Page):
     key = "process"
+    _export_job: _ExportJob | None = None        # 正在出的圖（一次一張）
+    _progress: float | None = None               # 預覽、開檔的進度
 
     def __init__(self, shell):
         super().__init__(shell)
         st = load_settings()
-        self.chain = ch.Chain(int(st.get("studio_memory_gb", 8)) * 2 ** 30)
+        gb = st.get("studio_memory_gb")                # 沒設定就看電腦的記憶體大小（chain.default_budget）
+        self.chain = ch.Chain(None if gb is None else int(gb * 2 ** 30))
         self.selected = -1
         self.view_mode = Var("result")
         self.layer_view = Var("combined")
         self.full_preview = Var(bool(st.get("studio_full_preview", True)))
         self.gpu_on = Var(bool(st.get("studio_gpu", True)))
         backend.enabled = bool(self.gpu_on.get())
-        self.export_opts = export.ExportOptions(**{k: v for k, v in (st.get("studio_export") or {}).items()
-                                                   if k in export.ExportOptions.__dataclass_fields__})
+        self._gpu_told: dict[str, float] = {}
+        self.export_opts = export.ExportOptions.from_dict(st.get("studio_export"))
         self.project_path: Path | None = None
         self.preset: str | None = presets.STANDARD     # 目前的預設集（None＝舊專案／自訂）；開新影像一律從標準開始
         self.view_kind = presets.view_of(self.preset)                           # 清單：simple（4 階段）／full
@@ -84,16 +136,30 @@ class StudioPage(Page):
         self.expanded: set[int] = set()
         self.loading = False
         self._job: _Job | None = None
+        self._compose_lock = threading.Lock()        # 重新合成一次一個（出圖也可能要用）
+        self._compose_target: tuple | None = None    # 最後一次要求的合成 (來源, 組合)
+        self._compose_done: dict | None = None       # 已經換上去的那個組合
+        self._pending_compose: dict | None = None
+        self._load_id = 0                            # 第幾次開檔：連開兩張時，先開的那張晚到就丟掉
+        self._saved: tuple | None = None             # 開檔或上次存專案時的步驟與合成（_work_print）
         self._threads: list[threading.Thread] = []   # 還在跑的背景工作（關頁面時要等它們結束）
         self._gen = 0
         self._busy_since = 0.0
         self._changed_at = 0.0           # 最後一次改參數的時間（速度紀錄用）
         self._live_step = False          # 最後一次改的是拖的參數（不是開關、加刪移動這種一次性的改動）：先看選到的那一步
         self._display_ms = 0.0
-        self._last: dict[str, ch.Result] = {}
+        # 正在看的畫面（對照時兩張，加上預覽區）；大張的在背景轉，_converting 是正在轉的。
+        # _used、_wanted：這一次 refresh_view 用到的、還沒轉好的
+        self._displays: list[_Display] = []
+        self._used: list[_Display] = []
+        self._wanted: list[ch.Result] = []
+        self._converting: tuple | None = None
+        self._shown_res: str | None = None
+        self._histogram_of: np.ndarray | None = None
         self._hover_text = ""
         self._tool_mode: str | None = None       # brush_exclude／brush_mask／pick_sel／pick_mask／crop／region
         self.bridge = Bridge(self._handle, self)
+        backend.on_fallback = lambda kind: self.bridge.post(("gpu_fallback", kind))
         self._quick_timer = delayed(self, RELEASE_MS, lambda: self._request("quick"))
         self._inter_timer = delayed(self, THROTTLE_MS, self._start_inter)
         self._inter_pending = False
@@ -126,9 +192,11 @@ class StudioPage(Page):
         self.project_btn = QPushButton(str(T("專案", "Project")))
         menu = QMenu(self.project_btn)
         menu.addAction(str(T("開啟專案…", "Open Project…")), self.ask_open_project)
-        menu.addAction(str(T("儲存專案…", "Save Project…")), self.ask_save_project)
+        need_image = [menu.addAction(str(T("儲存專案…", "Save Project…")), self.ask_save_project)]
         menu.addSeparator()
-        menu.addAction(str(T("重設為建議流程", "Reset to Recommended Steps")), self.reset_steps)
+        need_image.append(menu.addAction(str(T("重設為建議流程", "Reset to Recommended Steps")), self.ask_reset_steps))
+        # 還沒開圖也能從這裡開專案，只有存檔、重設要等有圖
+        menu.aboutToShow.connect(lambda: [a.setEnabled(self.chain.source is not None) for a in need_image])
         self.project_btn.setMenu(menu)
         self.region_btn = button(str(T("預覽區", "Preview area")),
                                  tooltip=str(T("在影像上框一塊，只算那一塊的完整解析度（調反摺積、降噪、銳化等細節時很快）；"
@@ -142,9 +210,13 @@ class StudioPage(Page):
         self.settings_menu = QMenu(self.settings_btn)
         self.settings_menu.aboutToShow.connect(self._fill_settings_menu)
         self.settings_btn.setMenu(self.settings_menu)
-        self.export_btn = button(str(T("出圖", "Export")), "prominent",
-                                 str(T("算完整解析度並存成 PNG／JPEG／TIFF／FITS（Ctrl+S）", "Render at full resolution and "
-                                       "save as PNG/JPEG/TIFF/FITS (Ctrl+S)")), self.ask_export)
+        self.export_btn = button("", "prominent", on_click=self._export_clicked)
+        widths = []
+        for text in self.EXPORT_TEXT.values():       # 寬度固定成放得下最長的字：出圖時換成「取消出圖」，頁首不會跳
+            self.export_btn.setText(str(text))
+            widths.append(self.export_btn.sizeHint().width())
+        self.export_btn.setMinimumWidth(max(widths))
+        self._update_export_btn()
         self.steps_panel = StepPanel()
         self.steps_panel.build_add_menu(self.add_step)
         self.steps_panel.selected.connect(self.select)
@@ -185,7 +257,9 @@ class StudioPage(Page):
         h.setContentsMargins(0, 0, 0, 0)
         h.setSpacing(0)
         # 左邊步驟清單、右側面板都可以拖曳調整寬度（英文版字比較長會切字）
-        h.addWidget(side_splitter(center, self.inspector, "process", D.panel_width + 16, self.steps_panel, 250), 1)
+        steps_width = 262 if get_language() == "zh" else 300       # 放得下圖層的名稱（英文比較長）
+        h.addWidget(side_splitter(center, self.inspector, "process", D.panel_width + 16, self.steps_panel,
+                                  steps_width), 1)
         ui = self.layout([self.layer_seg, self.view_seg],
                          [self.region_btn, self.settings_btn, self.open_btn, self.project_btn, self.export_btn],
                          body, None)
@@ -206,12 +280,42 @@ class StudioPage(Page):
             return ""
         return mix.label(src.compose) if src.compose else src.paths[0].stem
 
+    @property
+    def progress(self) -> float | None:
+        """狀態列與左側步驟欄的進度：出圖時一律是出圖的（預覽的進度看影像右下角和圖層清單）。"""
+        return self._progress if self._export_job is None else self._export_job.frac
+
+    @progress.setter
+    def progress(self, value: float | None) -> None:
+        self._progress = value
+
+    def status_text(self) -> str:
+        job = self._export_job
+        if job is None:
+            return super().status_text()
+        if job.cancelled.is_set():
+            return str(T(f"正在取消出圖：{job.path.name}…", f"Cancelling export: {job.path.name}…"))
+        return str(T(f"出圖中：{job.path.name}（可以繼續調整，不影響這張）",
+                     f"Exporting {job.path.name} (keep editing; this file won't change)"))
+
     def is_busy(self) -> bool:
-        return self._job is not None or self.loading
+        return self._job is not None or self.loading or self._export_job is not None
+
+    def has_work(self) -> bool:
+        """關視窗要先問的只有出圖：預覽隨時可以丟掉。"""
+        return self._export_job is not None
+
+    def can_rebuild(self) -> bool:
+        """只是在算預覽的話可以換語言（算好的照樣換上新的介面）；開檔、出圖要等它做完。"""
+        return not self.loading and self._export_job is None
+
+    def may_close(self) -> bool:
+        return self._may_discard()
 
     def close_page(self) -> None:
-        if self._job is not None:
-            self._job.cancelled.set()
+        for job in (self._job, self._export_job):
+            if job is not None:
+                job.cancelled.set()
         # 等背景工作結束：取消只在每塊之間生效，AI 推論可能還在跑；
         # 不等的話視窗／程式關掉時推論還在用 DirectML，會當掉
         self.wait_idle(30.0)
@@ -230,7 +334,7 @@ class StudioPage(Page):
 
     def ask_open(self) -> None:
         start = str(self.chain.source.paths[0].parent) if self.chain.source else load_settings().get("studio_dir", "")
-        paths, _ = QFileDialog.getOpenFileNames(self, str(T("開啟", "Open")), start, OPEN_FILTER)
+        paths, _ = QFileDialog.getOpenFileNames(self, str(T("開啟", "Open")), start, str(OPEN_FILTER))
         if paths:
             self.open_paths([Path(p) for p in paths])
 
@@ -253,13 +357,21 @@ class StudioPage(Page):
         if projects:
             self.open_project(projects[0])
             return
-        self._load([p for p in paths if p.is_file()], None, None, None)
+        files = [p for p in paths if p.is_file()]
+        if paths and not files:                  # 拖資料夾進來：以前沒有反應也沒說
+            self.set_status(lambda: str(T("請拖影像檔（XISF、FITS、TIFF）、專案檔或疊圖紀錄，不是資料夾",
+                                          "Drop image files (XISF, FITS, TIFF), a project or a stack record, "
+                                          "not a folder")))
+        elif files and self._may_discard():
+            self._load(files, None, None, None)
 
     def _load(self, paths: list[Path], compose: dict | None, coverages: list | None, steps: list | None,
-              meta: dict | None = None) -> None:
+              meta: dict | None = None, project: Path | None = None, note: str | None = None) -> None:
         if not paths:
             return
         self.loading = True
+        self._load_id += 1
+        n = self._load_id
         names = ", ".join(p.name for p in paths[:3])
         self.set_status(lambda: str(T(f"開啟 {names}…", f"Opening {names}…")), 0.0)
         save_settings(studio_dir=str(paths[0].parent))
@@ -268,14 +380,23 @@ class StudioPage(Page):
         def work() -> None:
             try:
                 src = ch.open_source(paths, compose, coverages)
-                post(("loaded", src, steps, meta))
+                post(("loaded", n, src, steps, meta, project, note))
             except Exception as exc:  # noqa: BLE001
-                post(("error", -1, f"{exc}\n\n{traceback.format_exc()[-1200:]}"))
+                post(("load_failed", n, names, exc, traceback.format_exc()))
 
         self._spawn(work, "studio-open")
 
-    def _loaded(self, src: ch.Source, steps: list | None, meta: dict | None = None) -> None:
+    def _load_failed(self, names: str, exc: Exception, trace: str) -> None:
         self.loading = False
+        text = T(f"打不開：{names}", f"Couldn't open {names}")
+        self.set_status(lambda: str(text), None)
+        log = errorlog.write(f"開檔：{names}\n{trace}")
+        error(self, f"{text}\n\n{_reason(exc, log)}", details="" if isinstance(exc, OSError) else trace)
+
+    def _loaded(self, src: ch.Source, steps: list | None, meta: dict | None = None,
+                project: Path | None = None, note: str | None = None) -> None:
+        self.loading = False
+        self.project_path = project              # 開新影像就跟上一個專案無關了：存檔的預設檔名不能還是它
         self.chain.set_source(src)
         self.chain.set_region(None)
         self._region_auto = False
@@ -291,12 +412,12 @@ class StudioPage(Page):
             # 開新影像一律用標準（0.3.0 起不記住上次選的預設集；阿噗流程等要的時候從選單選）
             self.preset = presets.STANDARD
             self.view_kind = self._preset_view(self.preset)
-            self.chain.steps = presets.template(self.preset or presets.STANDARD, src.color, src.narrowband,
-                                                self._custom_presets())
-        self._last.clear()
+            self.chain.steps = self._template()
+        self._saved = self._work_print()
         self.stage = None
         self.expanded = set()
         self.selected = len(self.chain.steps) - 1
+        self._displays, self._used, self._converting, self._shown_res = [], [], None, None
         self._fill_steps()
         self._build_inspector()
         # 整頁狀態跟著「有圖了」更新（出圖、專案、檢視切換）：以前只切畫面，那幾顆按鍵停在還沒開圖時的停用狀態，
@@ -311,7 +432,19 @@ class StudioPage(Page):
         # 去星要的繞射芒方向在原圖上量（約 4 秒）：先在背景量，跟前面幾步同時算（開檔第一次預覽少等幾秒）
         self.chain.prefetch_spike_angle()
         self._request("quick")
+        note = note or _averaged_note(src)
+        if note:
+            self._note_on_open(src, note)
         self._detect_filter(src)
+
+    def _note_on_open(self, src: ch.Source, text: str, tries: int = 0) -> None:
+        """開檔後要說的話放左下角：等第一張預覽出來才顯示，不然還沒看到就消失了。"""
+        if src is not self.chain.source:
+            return
+        if not self.image.has_image and tries < 240:
+            QTimer.singleShot(500, lambda: self._note_on_open(src, text, tries + 1))
+            return
+        self.image.set_note(text, 20000)
 
     # ------------------------------------------------------------------ 認濾鏡（只提示，不改步驟）
 
@@ -341,25 +474,62 @@ class StudioPage(Page):
         self._fill_steps()
         self._filter_hint(src)
 
-    def _filter_hint(self, src: ch.Source, tries: int = 0) -> None:
-        """雙峰、而且還沒加雙峰分離：左下角提示一次（不改步驟）。等第一張預覽出來才顯示，不然還沒看到就消失了。"""
-        if src is not self.chain.source or src.filter_guess is None or src.filter_guess.kind != "dualband":
+    def _filter_hint(self, src: ch.Source) -> None:
+        """雙峰、而且還沒加雙峰分離：左下角提示一次（不改步驟）。"""
+        if src.filter_guess is None or src.filter_guess.kind != "dualband" or \
+                any(s.kind == "dualband" for s in self.chain.steps):
             return
-        if any(s.kind == "dualband" for s in self.chain.steps):
-            return
-        if not self.image.has_image and tries < 240:
-            QTimer.singleShot(500, lambda: self._filter_hint(src, tries + 1))
-            return
-        self.image.set_note(str(T("看起來是雙峰濾鏡拍的：可以在「拉伸前」加「雙峰分離（實驗）」（校色會自動關掉）",
-                                  "Looks like a dual-band filter: try “Dual-band split (experimental)” under "
-                                  "“Before stretch”")), 20000)
+        self._note_on_open(src, str(T("看起來是雙峰濾鏡拍的：可以在「拉伸前」加「雙峰分離（實驗）」（校色會自動關掉）",
+                                      "Looks like a dual-band filter: try “Dual-band split (experimental)” under "
+                                      "“Before stretch”")))
+
+    # ------------------------------------------------------------------ 沒存的修改
+
+    def _template(self) -> list[ch.Step]:
+        """目前預設集的步驟（還沒動過的樣子）。"""
+        src = self.chain.source
+        return presets.template(self.preset or presets.STANDARD, src.color, src.narrowband, self._custom_presets())
+
+    @staticmethod
+    def _steps_print(steps: list[ch.Step]) -> list:
+        return [(s.key_part(), s.label) for s in steps]
+
+    def _work_print(self) -> tuple:
+        """目前的步驟與合成（檢視切換、筆刷大小不算）：跟開檔、存檔那時比，就知道有沒有沒存的修改。"""
+        compose = self._unfinished_compose() or self.chain.source.compose
+        return self._steps_print(self.chain.steps), json.dumps(compose, sort_keys=True, default=str)
+
+    def unsaved(self) -> bool:
+        """有沒有還沒存成專案的修改。原封不動的預設集不算：再套一次就有了。"""
+        if self.chain.source is None or self._saved is None:
+            return False
+        steps, compose = self._work_print()
+        return compose != self._saved[1] or (steps != self._saved[0] and steps != self._steps_print(self._template()))
+
+    def _ask_unsaved(self) -> int | None:
+        """0＝先存專案、1＝不存、None＝取消（測試時換掉）。"""
+        name = self.chain.source.title()
+        return ask_three(self, str(T(f"「{name}」的步驟改過，還沒存成專案。\n存起來，之後可以打開接著調；不存就沒有了。",
+                                     f"The steps for “{name}” have changes that aren't saved.\nSave them as a project "
+                                     "to pick up where you left off, or they will be lost.")),
+                         [str(T("存專案…", "Save project…")), str(T("不存", "Don't save")), str(T("取消", "Cancel"))])
+
+    def _may_discard(self) -> bool:
+        """要換掉目前的步驟之前（開別張、重設、換預設集、關視窗）：有沒存的修改就先問。True＝可以繼續。"""
+        if self.loading or not self.unsaved():       # 正在開別張：剛才已經問過了
+            return True
+        self.shell.step.set(self.key)                # 從別頁來的（送去後製、關視窗）：先讓人看到是哪一張
+        answer = self._ask_unsaved()
+        return answer == 1 or (answer == 0 and self.ask_save_project())
+
+    def ask_reset_steps(self) -> None:
+        if self.chain.source is not None and self._may_discard():
+            self.reset_steps()
 
     def reset_steps(self) -> None:
-        src = self.chain.source
-        if src is None:
+        if self.chain.source is None:
             return
-        self.chain.steps = presets.template(self.preset or presets.STANDARD, src.color, src.narrowband,
-                                            self._custom_presets())
+        self.chain.steps = self._template()
         self.selected = len(self.chain.steps) - 1
         self.stage = None
         self._structure_changed()
@@ -368,17 +538,15 @@ class StudioPage(Page):
 
     @staticmethod
     def _custom_presets() -> dict:
-        return dict(load_settings().get("studio_presets") or {})
+        """能用的自訂預設集（內容壞掉的那幾組不列出來，其他組照用）。"""
+        return {name: data for name, data in (load_settings().get("studio_presets") or {}).items()
+                if presets.usable(data)}
 
     def _preset_view(self, preset: str | None) -> str:
         if preset and preset.startswith(presets.CUSTOM):
             data = self._custom_presets().get(preset[len(presets.CUSTOM):]) or {}
             return data.get("view", presets.VIEW_FULL)
         return presets.view_of(preset)
-
-    def _confirm(self, text: str) -> bool:
-        """問使用者（測試時換掉）。"""
-        return QMessageBox.question(self, str(T("預設集", "Preset")), text) == QMessageBox.StandardButton.Yes
 
     def _ask_name(self) -> str | None:
         name, ok = QInputDialog.getText(self, str(T("存成預設集", "Save as preset")),
@@ -389,14 +557,9 @@ class StudioPage(Page):
         src = self.chain.source
         if action.startswith("choose:"):
             preset = action[len("choose:"):]
-            if src is not None:
-                current = presets.template(self.preset or presets.STANDARD, src.color, src.narrowband,
-                                           self._custom_presets())
-                if not presets.same_steps(self.chain.steps, current) and not self._confirm(str(T(
-                        "換預設集會換掉目前的步驟與參數，要繼續嗎？", "Switching presets replaces the current steps and "
-                        "settings. Continue?"))):
-                    self._fill_steps()
-                    return
+            if src is not None and not self._may_discard():
+                self._fill_steps()                   # 選單回到目前的預設集
+                return
             self.preset = preset
             self.view_kind = self._preset_view(preset)
             if src is not None:
@@ -407,7 +570,7 @@ class StudioPage(Page):
             name = self._ask_name()
             if not name or not self.chain.steps:
                 return
-            custom = self._custom_presets()
+            custom = dict(load_settings().get("studio_presets") or {})       # 這一版看不懂的也留著
             custom[name] = {"steps": presets.steps_to_dicts(self.chain.steps), "view": self.view_kind}
             save_settings(studio_presets=custom)
             self.preset = presets.CUSTOM + name
@@ -415,7 +578,7 @@ class StudioPage(Page):
             self.set_status(lambda: str(T(f"已存成預設集「{name}」", f"Saved preset “{name}”")))
         elif action.startswith("delete:"):
             name = action[len("delete:"):]
-            custom = self._custom_presets()
+            custom = dict(load_settings().get("studio_presets") or {})
             custom.pop(name, None)
             save_settings(studio_presets=custom)
             if self.preset == presets.CUSTOM + name:
@@ -433,34 +596,82 @@ class StudioPage(Page):
     def open_project(self, path: Path) -> None:
         try:
             source, steps, meta = ch.load_project(path)
-        except ch.ProjectFormatError as exc:
+        except (ch.ProjectFormatError, KeyError) as exc:     # KeyError：有這一版不認得的步驟
             error(self, str(T(f"這個專案檔是比較新的版本建立的（{exc}），請更新 APU Astro。",
                               f"This project was made by a newer version ({exc}); please update APU Astro.")))
             return
-        except Exception as exc:  # noqa: BLE001
-            error(self, str(exc))
+        except OSError as exc:
+            error(self, str(T(f"打不開：{path.name}", f"Couldn't open {path.name}")) + f"\n\n{_reason(exc)}")
             return
-        self.project_path = path
-        paths = [Path(p) for p in source.get("paths", [])]
-        missing = [p for p in paths if not p.is_file()]
-        if missing:
-            error(self, str(T("找不到專案的來源檔：\n", "Source files not found:\n")) + "\n".join(map(str, missing[:5])))
+        except (ValueError, TypeError, AttributeError):
+            error(self, str(T(f"{path.name} 的內容壞了，讀不出來（可能存到一半中斷，或不是 APU Astro 的專案檔）。",
+                              f"{path.name} is damaged and can't be read (saving may have been interrupted, or it "
+                              "isn't an APU Astro project).")))
             return
-        self._load(paths, source.get("compose"), source.get("coverages"), steps, meta)
+        old = [str(p) for p in source.get("paths", [])]
+        paths = self._locate_sources(old, path)
+        if paths is None or not self._may_discard():
+            return
+        coverages, note = list(source.get("coverages") or []), None
+        for i, (was, now) in enumerate(zip(old, paths)):
+            if now == Path(was):
+                continue
+            if i < len(coverages) and coverages[i]:
+                coverages[i] = ch.follow_move(coverages[i], was, now)       # 覆蓋率圖跟著搬（沒有就到新位置旁邊找）
+            note = note or str(T(f"來源檔改從這裡讀：{now.parent}（存一次專案就會記住）",
+                                 f"Source files are now read from {now.parent} (save the project to remember this)"))
+        self._load(paths, source.get("compose"), coverages, steps, meta, path, note)
 
-    def ask_save_project(self) -> None:
+    def _locate_sources(self, old: list[str], project: Path) -> list[Path] | None:
+        """專案的來源檔現在的位置。搬走了先自己找，找不到請使用者指定一張，其他的跟著找。None＝不開了。"""
+        picked: dict[int, Path] = {}
+        while True:
+            paths = ch.find_sources(old, project, picked)
+            missing = [i for i, p in enumerate(paths) if p is None]
+            if not missing:
+                return paths
+            new = self._ask_source([old[i] for i in missing], project)
+            if new is None:
+                return None
+            picked[missing[0]] = new
+
+    def _ask_source(self, missing: list[str], project: Path) -> Path | None:
+        """來源檔不在原本的位置：請使用者指定第一張現在在哪裡（測試時換掉）。"""
+        old = PureWindowsPath(missing[0])
+        more = str(T(f"（還有 {len(missing) - 1} 個也找不到，指定一個之後會跟著找）",
+                     f" ({len(missing) - 1} more missing; they'll be looked for next to the one you locate)")) \
+            if len(missing) > 1 else ""
+        if ask_three(self, str(T(f"找不到這個專案的來源檔：\n{missing[0]}{more}\n\n檔案搬走或改名的話，指定它現在的位置就能接著調。",
+                                 f"This project's source file is missing:\n{missing[0]}{more}\n\nIf it was moved or "
+                                 "renamed, locate it to keep going.")),
+                     [str(T("找檔案…", "Locate…")), str(T("取消", "Cancel"))]) is None:
+            return None
+        near = next((p for p in Path(missing[0]).parents if p.is_dir() and p != Path(p.anchor)), project.parent)
+        new, _ = QFileDialog.getOpenFileName(self, str(T(f"{old.name} 現在在哪裡？", f"Where is {old.name} now?")), str(near),
+                                             str(IMAGE_FILTER))
+        return Path(new) if new else None
+
+    def ask_save_project(self) -> bool:
+        """存專案。真的存好才回傳 True（按了取消、寫不進去都是 False）。"""
         if self.chain.source is None:
-            return
+            return False
         start = str(self.project_path or self.chain.source.paths[0].with_suffix(PROJECT_SUFFIX))
         path, _ = QFileDialog.getSaveFileName(self, str(T("儲存專案", "Save Project")), start,
                                               f"APU Astro (*{PROJECT_SUFFIX})")
-        if path:
-            p = Path(path)
-            if p.suffix.lower() != PROJECT_SUFFIX:
-                p = p.with_suffix(PROJECT_SUFFIX)
-            ch.save_project(self.chain, p, {"preset": self.preset, "view": self.view_kind})
-            self.project_path = p
-            self.set_status(lambda: str(T(f"專案已存：{p.name}", f"Project saved: {p.name}")))
+        if not path:
+            return False
+        p = Path(path)
+        if p.suffix.lower() != PROJECT_SUFFIX:
+            p = p.with_suffix(PROJECT_SUFFIX)
+        try:
+            ch.save_project(self.chain, p, {"preset": self.preset, "view": self.view_kind}, self._unfinished_compose())
+        except OSError as exc:
+            error(self, str(T(f"專案沒有存成功：{p.name}", f"The project wasn't saved: {p.name}")) + f"\n\n{_reason(exc)}")
+            return False
+        self.project_path = p
+        self._saved = self._work_print()
+        self.set_status(lambda: str(T(f"專案已存：{p.name}", f"Project saved: {p.name}")))
+        return True
 
     # ------------------------------------------------------------------ 步驟清單
 
@@ -560,7 +771,7 @@ class StudioPage(Page):
             return
         self.selected = index
         self.stage = None
-        self._set_tool(None)
+        self._set_tool(None, refresh=False)
         self._build_inspector()
         self.refresh_view()
         cached = self.chain.cached(index, "quick") if self.chain.source else None
@@ -576,7 +787,7 @@ class StudioPage(Page):
             return
         self.stage = stage
         self.selected = members[-1]
-        self._set_tool(None)
+        self._set_tool(None, refresh=False)
         self._build_inspector()
         self.refresh_view()
         if self.chain.source is not None and self.chain.cached(self.selected, "quick") is None:
@@ -598,7 +809,7 @@ class StudioPage(Page):
         lay = QVBoxLayout(inner)
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(8)
-        self.histogram = Histogram()
+        self.histogram, self._histogram_of = Histogram(), None
         lay.addWidget(self.histogram)
         self._visibility: list[tuple[QWidget, object, dict]] = []
         step = self.current_step()
@@ -667,6 +878,8 @@ class StudioPage(Page):
         preset = Var(current["preset"])
         g.add(Segmented(options, preset, stretch=True))
         preset.subscribe(lambda v: v != mix.CUSTOM and self._recompose(mix.for_preset(v, src.filters)), g)
+        for text in _compose_notes(src):
+            g.add(label("⚠ " + text, D.beta, 8.5, wrap=True))
         by_source = {c[1]: c for c in current["channels"] if c[1] >= 0}
         roles = list(mix.ROLES)
         for i, (path, filt) in enumerate(zip(src.paths, src.filters)):
@@ -676,7 +889,7 @@ class StudioPage(Page):
             row = QWidget()
             rl = QHBoxLayout(row)
             rl.setContentsMargins(0, 0, 0, 0)
-            combo = QComboBox()
+            combo = ComboBox()
             combo.addItems([str(self.ROLE_NAMES[r]) for r in roles] + [str(T("不使用", "Not used"))])
             combo.setCurrentIndex(roles.index(chan[0]) if chan and chan[0] in roles else len(roles))
             combo.activated.connect(lambda idx, k=i: self._compose_file(k, role=roles[idx] if idx < len(roles)
@@ -700,7 +913,7 @@ class StudioPage(Page):
         shifts = getattr(src.composer, "shifts", None) or {}
         moved = {k: v for k, v in shifts.items() if v >= 0.1}
         if moved:
-            g.add(label(str(T("合成前對齊：", "Aligned before mixing: ")) + "、".join(
+            g.add(label(str(T("合成前對齊：", "Aligned before mixing: ")) + listed(
                 f"{src.filters[k] or src.paths[k].stem} {v:.1f} px" for k, v in moved.items()), D.secondary, 8,
                 wrap=True), 6)
         return g
@@ -710,7 +923,7 @@ class StudioPage(Page):
         """改第 index 張檔案的角色（None＝不使用）、強度或顏色；組合名稱依結果重新判斷。"""
         src = self.chain.source
         # 接著上一次要求的改（還在等、還在算的那次），不然連續改兩項時前一項會被蓋掉
-        target = getattr(self, "_compose_target", None)
+        target = self._compose_target
         cur = mix.normalize(target[1] if target and target[0] is src else src.compose)
         by_source = {c[1]: list(c) for c in cur["channels"] if c[1] >= 0}
         chan = by_source.get(index)
@@ -756,28 +969,33 @@ class StudioPage(Page):
 
     def _run_recompose(self) -> None:
         src = self.chain.source
-        compose = getattr(self, "_pending_compose", None)
+        compose = self._pending_compose
         if src is None or src.composer is None or compose is None:
             return
         self._pending_compose = None
         post = self.bridge.post
         self.set_status(lambda: str(T("重新合成…", "Recombining…")), 0.0)
 
-        lock = self.__dict__.setdefault("_compose_lock", threading.Lock())
-
         def work() -> None:
             try:
                 # 一次只合成一個；排在後面、已經不是最新要求的就跳過（不然先後順序亂掉，留下的是舊的設定）
-                with lock:
-                    target = getattr(self, "_compose_target", None)
+                with self._compose_lock:
+                    target = self._compose_target
                     if target is not None and target[1] is not compose:
                         return
                     ch.recompose(src, compose)
-                post(("recomposed", compose.get("preset")))
+                post(("recomposed", src, compose))
             except Exception as exc:  # noqa: BLE001
-                post(("error", -1, str(exc)))
+                post(("compose_failed", src, exc, traceback.format_exc()))
 
         self._spawn(work, "studio-compose")
+
+    def _unfinished_compose(self) -> dict | None:
+        """剛改了合成（角色、顏色、強度）、還沒換到畫面上的那個組合；都換好了是 None。"""
+        target = self._compose_target
+        if target is None or target[0] is not self.chain.source or target[1] is self._compose_done:
+            return None
+        return target[1]
 
     def _build_step(self, lay: QVBoxLayout, step: ch.Step) -> None:
         tool = tools_mod.get(step.kind)
@@ -794,15 +1012,16 @@ class StudioPage(Page):
         for w in (r.state.warnings if r else []):
             lay.addWidget(label("⚠ " + str(w), D.beta, 8.5, wrap=True))
         g = self._card(str(T("設定", "Settings")), key=f"tool.{step.kind}")
-        if tool.maskable and self._separated_before(self.selected) and step.kind not in ("star_merge",):
+        choices = tools_mod.LAYER_CHOICES if tool.maskable and step.kind != "star_merge" else \
+            tools_mod.LAYER_CHOICES[2:] if step.kind == "stretch" else []
+        if not self._separated_before(self.selected):
+            # 沒有星點層：指定作用在星點層的步驟沒有作用，讓人改成整張（再打開去星時就是無星圖）
+            choices = [("starless", T("整張", "Whole image")), tools_mod.LAYER_CHOICES[3]] \
+                if choices and step.layer == "stars" else []
+        if choices:
             lv = Var(step.layer)
             g.add(label(str(T("作用在", "Apply to")), D.secondary, 8.5))
-            g.add(Segmented([(k, str(t)) for k, t in tools_mod.LAYER_CHOICES], lv, stretch=True))
-            lv.subscribe(lambda v: self._set_layer(step, v), g)
-        elif step.kind == "stretch" and self._separated_before(self.selected):
-            lv = Var(step.layer)
-            g.add(label(str(T("作用在", "Apply to")), D.secondary, 8.5))
-            g.add(Segmented([(k, str(t)) for k, t in tools_mod.LAYER_CHOICES[2:]], lv, stretch=True))
+            g.add(Segmented([(k, str(t)) for k, t in choices], lv, stretch=True))
             lv.subscribe(lambda v: self._set_layer(step, v), g)
         for spec in tool.controls():
             w = self._control(spec, step)
@@ -823,24 +1042,29 @@ class StudioPage(Page):
         hl.addWidget(label(str(presets.STAGES[stage]), D.label, 11, bold=True), 1)
         lay.addWidget(head)
         br = presets.branch_of(self.chain.steps)
+        warnings = self._step_warnings()
         for i in presets.stage_steps(self.chain.steps, stage):
             step = self.chain.steps[i]
             tool = tools_mod.get(step.kind)
             title = step.label or str(tool.title)
-            if br[i] in ("starless", "stars"):
-                title += "（" + str(T("無星圖", "starless") if br[i] == "starless" else T("星點", "stars")) + "）"
+            part = br[i] or ("stars" if step.layer == "stars" else None)
+            if part in ("starless", "stars"):
+                title += bracket(str(T("無星圖", "starless") if part == "starless" else T("星點", "stars")))
             g = self._card(f"{presets.display_numbers(self.chain.steps)[i]}. {title}", str(tool.help),
                            key=f"stage.{step.kind}")
+            for w in warnings.get(i, []):
+                g.add(label("⚠ " + str(w), D.beta, 8.5, wrap=True))
             on = Var(step.enabled)
             g.add(ParameterToggle(str(T("使用這一步", "Use this step")), on))
             on.subscribe(lambda v, s=step: self._set_enabled(s, v), g)
             specs = {c.get("key"): c for c in tool.controls()}
             for key in presets.key_params(step):
                 spec = specs.get(key)
-                if spec is not None:
-                    w = self._control(spec, step)
-                    if w is not None:
-                        g.add(w)
+                w = self._control(spec, step) if spec is not None else None
+                if w is not None:
+                    g.add(w)
+                    if spec.get("show"):         # 這個方法用不到的不顯示（調了沒作用）
+                        self._visibility.append((w, spec["show"], step.params))
             lay.addWidget(g)
         more = button(str(T("展開細步驟（全部參數）", "Show the detailed steps (all settings)")),
                       on_click=lambda: self._expand_stage(stage))
@@ -938,7 +1162,7 @@ class StudioPage(Page):
             if len(opts) <= 3 and sum(len(o[1]) for o in opts) <= 16:
                 v.addWidget(Segmented(opts, var, stretch=True))
             else:
-                combo = QComboBox()
+                combo = ComboBox()
                 for k, lbl in opts:
                     combo.addItem(lbl, k)
                 combo.setCurrentIndex(max(0, [k for k, _ in opts].index(var.get()) if var.get() in
@@ -1058,7 +1282,7 @@ class StudioPage(Page):
             "Switch the view to Mask to see it in red.")), key="mask")
         m = step.mask
         mode = self._bind(m, "mode", lambda _v: self._fill_steps())
-        combo = QComboBox()
+        combo = ComboBox()
         for k, lbl in MASK_MODES:
             combo.addItem(str(lbl), k)
         keys = [k for k, _ in MASK_MODES]
@@ -1104,6 +1328,21 @@ class StudioPage(Page):
             except RuntimeError:
                 pass
 
+    def _gpu_fell_back(self, kind: str) -> None:
+        """顯示卡不行、改用 CPU 算：說一聲（不然只覺得突然很慢）。同一種一分鐘最多說一次。"""
+        if time.time() - self._gpu_told.get(kind, 0.0) < 60:
+            return
+        self._gpu_told[kind] = time.time()
+        text = {"memory": T("顯示卡記憶體不夠（可能有別的程式在用），這一步改用 CPU 算，會慢一些",
+                            "Not enough GPU memory (another program may be using it); this step ran on the CPU, which is "
+                            "slower"),
+                "ai": T("AI 沒辦法用顯示卡（沒有支援的、記憶體不夠，或驅動出錯），改用 CPU 算，會慢很多",
+                        "The AI model couldn't use the GPU (unsupported, out of memory or a driver problem) and is running "
+                        "on the CPU, which is much slower"),
+                "error": T("顯示卡出錯，重開程式以前都改用 CPU 算，會慢一些",
+                           "The GPU reported an error; the CPU will be used until you restart the app, which is slower")}
+        self.image.set_note(str(text.get(kind, text["memory"])), 10000)
+
     def _gpu_changed(self, on) -> None:
         backend.enabled = bool(on)
         save_settings(studio_gpu=bool(on))
@@ -1113,7 +1352,7 @@ class StudioPage(Page):
     def _toggle_tool(self, mode: str) -> None:
         self._set_tool(None if self._tool_mode == mode else mode)
 
-    def _set_tool(self, mode: str | None) -> None:
+    def _set_tool(self, mode: str | None, refresh: bool = True) -> None:
         self._tool_mode = mode
         step = self.current_step()
         if mode in ("brush_exclude", "brush_mask"):
@@ -1134,7 +1373,8 @@ class StudioPage(Page):
                     b.setChecked(mode == m)
             except RuntimeError:
                 pass
-        self.refresh_view()
+        if refresh:
+            self.refresh_view()
 
     def _stroke(self, x: float, y: float, r: float, add: bool) -> None:
         step = self.current_step()
@@ -1154,24 +1394,47 @@ class StudioPage(Page):
         self.schedule()
 
     def _picked(self, fx: float, fy: float) -> None:
-        r = self.chain.cached(self.selected - 1, "quick") if self.selected >= 0 else None
-        if r is None:
+        """滴管點了一下：取這一步輸入（快速預覽）那個位置的顏色。"""
+        step, mode = self.current_step(), self._tool_mode
+        if step is None or mode not in ("pick_sel", "pick_mask"):
             return
-        disp = ch.display_of(r.state, "starless" if r.state.separated else "combined")
+        r = self.chain.cached(self.selected - 1, "quick")
+        if r is not None:
+            self._pick_from(r, fx, fy)
+            return
+        # 輸入還沒算好：算好了自動取這一點（以前點了沒反應，也不說為什麼）
+        index, steps, chain, post = self.selected - 1, self.chain.snapshot(), self.chain, self.bridge.post
+        self.image.set_note(str(T("正在取色…", "Reading the colour…")), 20000)
+
+        def work() -> None:
+            try:
+                got = chain.evaluate(index, "quick", steps)
+            except Exception:  # noqa: BLE001  （那一步算不出來的話，預覽那邊會報錯）
+                got = None
+            post(("pick_ready", step.id, mode, got, fx, fy))
+
+        self._spawn(work, "studio-pick")
+
+    def _pick_from(self, r: ch.Result, fx: float, fy: float) -> None:
+        step = self.current_step()
+        names = tools_mod.get(step.kind).target_layers(r.state, step.layer)
+        disp = ch.display_of(r.state, names[0] if r.state.separated and names else "combined")
         if disp.shape[0] < 3:
+            self._set_tool(None)
+            self.image.set_note(str(T("單色影像沒有顏色可以選", "A mono image has no colours to pick")), 4000)
             return
+        self.image.set_note("")
         s = self.chain.scale("quick")
         x, y = int(fx / s), int(fy / s)
         h, w = disp.shape[1:]
         patch = disp[:, max(0, y - 1):min(h, y + 2), max(0, x - 1):min(w, x + 2)].reshape(3, -1).mean(axis=1)
-        hue, _c = ops.oklab_hue(tuple(float(v) for v in patch))
-        step = self.current_step()
+        hue, chroma = ops.oklab_hue(tuple(float(v) for v in patch))
         if self._tool_mode == "pick_mask":
             step.mask["hue"] = round(hue)
             if getattr(self, "_mask_hue_var", None) is not None:
                 self._mask_hue_var.set(round(hue))
         else:
-            step.params["sel_hue"] = round(hue)
+            step.params["sel_hue"] = round(tcolor.hue_after_palette(hue, chroma, step.params.get("palette", "none")))
             step.params["sel_on"] = True
             self._build_inspector()
         self._set_tool(None)
@@ -1211,7 +1474,6 @@ class StudioPage(Page):
             self._region_auto = False
             self._inset = None
             self._set_tool(None)
-            self.refresh_view()
             self._auto_region()
             self._detail_timer()
             return
@@ -1370,9 +1632,9 @@ class StudioPage(Page):
             return True
         return self.layer_view.get() != "combined" and self._separated_before(self.selected + 1)
 
-    def _request(self, res: str) -> None:
-        if self.chain.source is None:
-            return
+    def _request(self, res: str, quiet: bool = False) -> None:
+        if self.chain.source is None or (res == "full" and self._export_job is not None):
+            return                              # 出圖正在算完整解析度：不同時算兩份，出完圖再接著算
         # 拖曳中（互動層，或小圖拖曳中的快速層）只算到選到的那一步；其他一律算到成品
         live = res == "inter" or (res == "quick" and self._quick_timer.isActive())
         index = max(self._view_index(), self.selected) if live else len(self.chain.steps) - 1
@@ -1387,7 +1649,7 @@ class StudioPage(Page):
         if self._job is not None:
             self._job.cancelled.set()
         self._gen += 1
-        job = _Job(self._gen, index, res)
+        job = _Job(self._gen, index, res, quiet)
         self._job = job
         steps = self.chain.snapshot()
         post = self.bridge.post
@@ -1415,12 +1677,12 @@ class StudioPage(Page):
                 post(("cancelled", job.gen))
             except RegionOutside:
                 post(("region_outside", job.gen))
-            except Exception:  # noqa: BLE001
-                post(("error", job.gen, traceback.format_exc()))
+            except Exception as exc:  # noqa: BLE001
+                post(("error", job.gen, exc, traceback.format_exc()))
 
         self._spawn(work, f"studio-{res}")
         self._set_busy(res, 0.0)
-        if res == "inter":
+        if res == "inter" or quiet:
             return
         text = (T("預覽中…", "Previewing…") if res == "quick" else T("算完整解析度…", "Rendering full resolution…")
                 if res == "full" else T("算預覽區…", "Rendering preview area…"))
@@ -1439,10 +1701,43 @@ class StudioPage(Page):
     def _handle(self, ev: tuple) -> None:
         kind = ev[0]
         if kind == "loaded":
-            self._loaded(ev[1], ev[2], ev[3] if len(ev) > 3 else None)
+            if ev[1] == self._load_id:
+                self._loaded(*ev[2:])
+        elif kind == "load_failed":
+            if ev[1] == self._load_id:
+                self._load_failed(*ev[2:])
         elif kind == "filter":
             self._filter_found(ev[1], ev[2])
+        elif kind == "displays":
+            if ev[1] is self._converting:
+                self._converting = None
+                self._displays += ev[2]
+                self.refresh_view()
+        elif kind == "export_progress":
+            if ev[1] is self._export_job:
+                ev[1].frac = float(ev[2])
+                self.status_changed.emit()
+                self.rail_changed.emit()
+        elif kind in ("exported", "export_cancelled", "export_failed"):
+            if ev[1] is self._export_job:
+                self._export_ended(*ev)
+        elif kind == "pick_ready":
+            step = self.current_step()
+            self.image.set_note("")
+            if step is not None and step.id == ev[1] and self._tool_mode == ev[2] and ev[3] is not None:
+                self._pick_from(ev[3], ev[4], ev[5])
+        elif kind == "compose_failed":
+            if ev[1] is self.chain.source:
+                self._compose_target = None          # 維持畫面上現在的合成，面板也照它
+                if self.stage is None and self.current_step() is None:
+                    self._build_inspector()
+                log = errorlog.write(f"重新合成：\n{ev[3]}")
+                error(self, str(T("重新合成沒有成功，維持原本的合成。", "Couldn't recombine; keeping the previous "
+                                  "combination.")) + f"\n\n{_reason(ev[2], log)}")
         elif kind == "recomposed":
+            if ev[1] is not self.chain.source:       # 合成到一半換了別張
+                return
+            self._compose_done = ev[2]
             # 角色、顏色、組合改了才重建面板（拖強度時不重建，不然滑桿拖到一半不見）
             src = self.chain.source
             if (src is not None and self.stage is None and self.current_step() is None
@@ -1459,21 +1754,24 @@ class StudioPage(Page):
                 self._set_busy(ev[4], float(ev[2]))
                 if ev[4] == "inter":
                     return
-                if ev[4] == "quick":
+                if ev[4] == "quick" and not self._job.quiet:
                     # 圖層清單：正在算的那一層顯示進度（evaluate 回報的是整串的進度：(第幾步＋這一步的進度)／步數）
                     pos = float(ev[2]) * (self._job.index + 1)
                     i = min(int(pos), self._job.index)
                     if ev[3]:
                         self.steps_panel.set_running(i, pos - i)
+                if self._job.quiet:
+                    return
                 self.progress = float(ev[2])
                 self.status_changed.emit()
                 self.rail_changed.emit()
         elif kind == "result":
             r: ch.Result = ev[2]
+            quiet = False
             if self._job is not None and ev[1] == self._job.gen:
+                quiet = self._job.quiet
                 self._job = None
                 self._set_busy(None)
-            self._last[r.res] = r
             if r.res == "inter":
                 self.has_result = True
                 self.refresh_view()
@@ -1492,7 +1790,8 @@ class StudioPage(Page):
             if slow is not None and len(r.timings) > 1:
                 name = tools_mod.get(slow[0]).title
                 text = T(f"{text.zh}・最慢：{name.zh} {slow[1]:.1f} 秒", f"{text.en} · slowest: {name.en} {slow[1]:.1f} s")
-            self.set_status(lambda: str(text), None)
+            if not quiet:
+                self.set_status(lambda: str(text), None)
             self.has_result = True
             self.refresh_view()
             self._log_perf(r, took)
@@ -1512,19 +1811,23 @@ class StudioPage(Page):
             self.chain.set_region(None)
             self._region_auto = False
             self._inset = None
+            self._set_busy(None)                 # 不然「預覽區」計算中的字一直留著
             self._sync_region_btn()
             self.refresh_view()
-            self.set_status(lambda: str(T("預覽區被裁切掉了，回到整張", "The preview area was cropped away; showing the "
-                                          "whole image")), None)
+            text = T("預覽區被裁切掉了，回到整張", "The preview area was cropped away; showing the whole image")
+            self.set_status(lambda: str(text), None)
+            self.image.set_note(str(text), 5000)
+            self._detail_timer()                 # 接著算整張的完整解析度
         elif kind == "error":
-            if ev[1] == -1:
-                self.loading = False
-            if self._job is not None and ev[1] == self._job.gen:
+            _, gen, exc, trace = ev
+            if self._job is not None and gen == self._job.gen:
                 self._job = None
                 self._set_busy(None)
             self.set_status(lambda: str(T("發生錯誤", "Something went wrong")), None)
-            errorlog.write(f"後製：\n{ev[2]}")       # 以前只跳對話框，關掉就查不到
-            error(self, str(ev[2])[-2000:])
+            log = errorlog.write(f"後製：\n{trace}")       # 以前只跳對話框，關掉就查不到
+            error(self, f"{_failed_step(exc)}\n\n{_reason(exc, log)}", details=trace)
+        elif kind == "gpu_fallback":
+            self._gpu_fell_back(ev[1])
 
     def _log_perf(self, r: ch.Result, wall: float | None = None) -> None:
         """速度紀錄（perflog）：這張從改參數到出來多久、重算了哪幾步、轉成顯示用多久。"""
@@ -1560,56 +1863,126 @@ class StudioPage(Page):
             return None
         return self.chain.cached(index, "full") or self.chain.cached(index, "quick") or self.chain.cached(index, "inter")
 
+    def _pair_for(self, index: int) -> tuple[ch.Result | None, ch.Result | None]:
+        """對照前後：第 index 步和前一步，用同一種解析度的（一邊完整、一邊快速的話大小不同，比不起來）。
+        裁切這種前後大小不同的步驟沒有得比，前一步是 None。"""
+        for res in ("full", "quick", "inter"):
+            now, before = self.chain.cached(index, res), self.chain.cached(index - 1, res)
+            if now is not None and before is not None:
+                a, b = (next(iter(r.state.layers.values())).shape[-2:] for r in (now, before))
+                return now, before if a == b else None
+        return self._result_for(index), None
+
+    def _display(self, r: ch.Result, layer: str, wait: bool = False) -> _Display | None:
+        """結果 r 的畫面。大張的（_heavy）還沒轉過就先回傳 None、記下來在背景轉（refresh_view 最後的 _convert）；
+        wait：沒有別的可以先看，就在這裡轉。"""
+        d = next((d for d in [*self._used, *self._displays] if d.fits(self.chain, r, layer)), None)
+        if d is None:
+            if _heavy(r) and not wait:
+                self._wanted.append(r)
+                return None
+            d = _Display(self.chain, r, layer)
+        self._used.append(d)
+        return d
+
+    def _displays_for(self, results: list[ch.Result], layer: str) -> tuple[list[ch.Result], list[_Display]]:
+        """這些結果轉成畫面。完整解析度的轉一張約 0.3 秒：先用快速預覽的，在背景轉好再換上去
+        （0.6.0 以前在這裡等，點一步停 0.6 秒、切到對照停 1.3 秒）。回傳真正要顯示的結果與它們的畫面。"""
+        quick = [self.chain.cached(r.index, "quick") for r in results]
+        got = [self._display(r, layer, wait=None in quick) for r in results]
+        return (results, got) if None not in got else (quick, [self._display(q, layer) for q in quick])
+
+    def _keep_displays(self) -> None:
+        """正在看的留著；剛看過、結果還在的也留（結果和對照切來切去，不會每次先糊一下），總共最多佔記憶體上限的
+        八分之一（完整解析度一份約 240 MB；記憶體小的電腦就只留正在看的）。"""
+        room = self.chain.memory_budget // 8 - sum(d.image.nbytes for d in self._used)
+        for d in self._displays:
+            if d not in self._used and d.alive() and d.image.nbytes <= room:
+                room -= d.image.nbytes
+                self._used.append(d)
+        self._displays = self._used
+
+    def _convert(self, results: list[ch.Result], layer: str) -> None:
+        """在背景把完整解析度的結果轉成畫面，好了再更新一次。同樣的正在轉就讓它繼續。"""
+        want = [(id(a), layer) for r in results for a in r.state.layers.values()]
+        if self._converting is not None and self._converting[0] == want:
+            return
+        self._converting = job = (want, results) if results else None
+        if job is None:
+            return
+        chain, post = self.chain, self.bridge.post
+        bases = [chain.base_key(r.index) for r in results]
+
+        def work() -> None:
+            done = []
+            for r, base in zip(results, bases):
+                if self._converting is not job:                      # 又在看別的了
+                    return
+                done.append(_Display(chain, r, layer, base))
+            post(("displays", job, done))
+
+        self._spawn(work, "studio-display")
+
     def refresh_view(self) -> None:
         if not hasattr(self, "image") or self.chain.source is None:
             return
-        index = self._view_index()
-        r = self._result_for(index)
+        index, mode, layer = self._view_index(), self.view_mode.get(), self.layer_view.get()
+        r, before = self._pair_for(index) if mode == "compare" and index >= 0 else (self._result_for(index), None)
         if r is None:
             return
+        self._used, self._wanted = [], []
         step = self.current_step()
-        scale = self.chain.scale(r.res)
         # 圖層切換：顯示的結果是分層的，或選到的步驟在去星後（切到無星圖／星點層就改看那一步）
         self.layer_seg.setVisible(r.state.separated or self._separated_before(self.selected + 1))
         t0 = time.perf_counter()
-        disp = self.chain.display(r, self.layer_view.get())
+        results, displays = self._displays_for([r] if before is None else [r, before], layer)
         self._display_ms = (time.perf_counter() - t0) * 1000
-        self._note_stats(index, r)
+        r, now = results[0], displays[0]
+        scale = self.chain.scale(r.res)
+        self._shown_res = r.res
+        if not self._wanted:                # 完整解析度的正在轉：等真的換上去再說「改用完整解析度的統計」
+            self._note_stats(index, r)
         self.image.set_label(self._status_label(index, r))
+        special = None
         if step is not None and step.kind == "gradient" and self._tool_mode != "crop":
             view = step.params.get("view", "result")
-            if view in ("model", "removed") and r.views.get("model" if view == "model" else "removed") is not None:
-                arr = r.views["model" if view == "model" else "removed"]
+            bg = r.views.get("background")
+            if view in ("model", "removed") and bg is not None:
+                # 背景面很平滑：一律用快速預覽的大小展開（完整解析度展開要 240 MB）
+                a, special_scale = bg.shown(view, max(scale, self.chain.scale("quick")))
                 if view == "model":
-                    disp = ops.auto_display(ops.planes(arr))
+                    special = ops.auto_display(a)
                 else:
-                    a = ops.planes(arr)
                     lo, hi = float(a.min()), float(a.max())
-                    disp = np.clip((a - lo) / max(hi - lo, 1e-9), 0, 1)
-        mode = self.view_mode.get()
-        self.image.set_compare(None)
+                    special = np.clip((a - lo) / max(hi - lo, 1e-9), 0, 1)
         self.image.set_overlay(None)
-        if mode == "compare" and index >= 0:
-            prev = self._result_for(index - 1)
-            if prev is not None and prev.state.layers and \
-                    next(iter(prev.state.layers.values())).shape[-2:] == next(iter(r.state.layers.values())).shape[-2:]:
-                self.image.set_compare(self.chain.display(prev, self.layer_view.get()),
-                                       (str(T("之前", "Before")), str(T("之後", "After"))),
-                                       pixel_scale=self.chain.scale(prev.res))
-        self.image.set_image(disp, keep_view=True, pixel_scale=scale)
-        self._show_inset(index, mode, special_view=disp is not None and step is not None and step.kind == "gradient"
+        if before is not None:
+            was, labels = displays[1], (str(T("之前", "Before")), str(T("之後", "After")))
+            if self.image.compare is not was.image or self.image.compare_labels != labels:
+                self.image.set_compare(was.image, labels, scale, was.preview)
+        elif self.image.compare is not None:
+            self.image.set_compare(None)
+        if special is not None:
+            self.image.set_image(special, True, special_scale)
+        elif self.image.full is not now.image or self.image.pixel_scale != scale:
+            self.image.set_image(now.image, True, scale, now.preview)
+        self._show_inset(index, mode, special_view=step is not None and step.kind == "gradient"
                          and step.params.get("view", "result") != "result" and self._tool_mode != "crop")
+        self._convert(self._wanted, layer)
+        self._keep_displays()
         if mode == "mask":
-            self._show_mask_overlay()
+            self._show_mask_overlay(r)
         self._show_overlay()
-        if step is not None and step.kind == "gradient" and step.params.get("view") == "samples" and                 r.views.get("sky_cells") is not None and self._tool_mode is None:
-            cells, cell = r.views["sky_cells"]
-            grid = (~cells).astype(np.float32)
-            # 取樣格是在快速層量的（完整解析度、互動層沿用）：疊色用快速層的像素大小
-            self.image.set_overlay(np.kron(grid, np.ones((cell, cell), np.float32)), "#ff5050",
-                                   r.views.get("sky_cells_scale", scale), 0.35)
+        if (step is not None and step.kind == "gradient" and step.params.get("view") == "samples"
+                and r.views.get("background") is not None and self._tool_mode is None):
+            bg = r.views["background"]
+            # 取樣格是在擬合的那個解析度量的（通常是快速層，完整解析度、互動層沿用）：疊色用那個解析度的像素大小
+            self.image.set_overlay(np.kron((~bg.mask).astype(np.float32), np.ones((bg.cell, bg.cell), np.float32)),
+                                   "#ff5050", bg.scale, 0.35)
         if r.res != "inter":       # 拖曳中（互動層）不更新直方圖（約 10 ms），放手後快速層再更新
-            self.histogram.set_image(self.image.preview)
+            if self._histogram_of is not self.image.preview:
+                self._histogram_of = self.image.preview
+                self.histogram.set_image(self.image.preview)
             if getattr(self, "_curve_editor", None) is not None:
                 try:
                     self._curve_editor.set_histogram(self.image.preview)
@@ -1624,17 +1997,16 @@ class StudioPage(Page):
         if step is None:
             parts.append(str(T("來源", "Source")))
         elif self.stage is not None and self._tool_mode != "crop" and index != self.selected:
-            parts.append(str(T("成品", "Final")) + "（" + str(T("調", "editing ")) + str(presets.STAGES[self.stage]) + "）")
+            parts.append(str(T("成品", "Final")) + bracket(str(T("調", "editing ")) + str(presets.STAGES[self.stage])))
         elif self.stage is not None and self._tool_mode != "crop":
             no = presets.display_numbers(self.chain.steps)[index]
-            parts.append(f"{presets.STAGES[self.stage]}（" + str(T(f"到第 {no} 步", f"through step {no}"))
-                         + "）")
+            parts.append(str(presets.STAGES[self.stage]) + bracket(str(T(f"到第 {no} 步", f"through step {no}"))))
         elif index != self.selected and self._tool_mode != "crop" and 0 <= self.selected < len(self.chain.steps):
             # 成品（選到的步驟不是最後一步）：註明現在在調哪一步
             cur = self.chain.steps[self.selected]
             no = presets.display_numbers(self.chain.steps)[self.selected]
-            parts.append(str(T("成品", "Final")) + "（" + str(T(f"調第 {no} 步 ", f"editing step {no} "))
-                         + (cur.label or str(tools_mod.get(cur.kind).title)) + "）")
+            parts.append(str(T("成品", "Final")) + bracket(str(T(f"調第 {no} 步 ", f"editing step {no} "))
+                                                         + (cur.label or str(tools_mod.get(cur.kind).title))))
         else:
             no = presets.display_numbers(self.chain.steps)[index]
             parts.append(str(T(f"第 {no} 步", f"Step {no}")) + " " +
@@ -1681,22 +2053,22 @@ class StudioPage(Page):
             return
         layer = self.layer_view.get()
         r = self.chain.cached(index, res)
-        if r is not None:
-            got = self.chain.region_display(r, layer)
-            if got is None:
-                self.image.set_inset(None)
-                return
-            before = None
-            if mode == "compare":
-                pr = self.chain.cached(index - 1, res) if index >= 0 else None
-                pg = self.chain.region_display(pr, layer) if pr is not None else None
-                if pg is not None and pg[1] == got[1] and pg[0].shape == got[0].shape:
-                    before = pg[0]
-            self._inset = (index, layer, got[0], got[1], before)
-            self.image.set_inset(got[0], got[1], before, stale=False)
-        else:
-            # 參數改了、預覽區還沒算好：不蓋舊的那一塊（會擋住拖曳中的互動層／快速層），等新的算好再疊上去
+        d = self._display(r, layer) if r is not None else None
+        got = self.chain.region_display(r, layer, d.image) if d is not None else None
+        if got is None:
+            # 參數改了、預覽區還沒算好（或正在背景轉成畫面）：不蓋舊的那一塊（會擋住拖曳中的互動層／快速層），
+            # 等新的算好再疊上去
             self.image.set_inset(None)
+            return
+        before = None
+        if mode == "compare":
+            pr = self.chain.cached(index - 1, res) if index >= 0 else None
+            pd = self._display(pr, layer) if pr is not None else None
+            pg = self.chain.region_display(pr, layer, pd.image) if pd is not None else None
+            if pg is not None and pg[1] == got[1] and pg[0].shape == got[0].shape:
+                before = pg[0]
+        self._inset = (index, layer, got[0], got[1], before)
+        self.image.set_inset(got[0], got[1], before, stale=False)
 
     def _show_overlay(self) -> None:
         """筆刷畫的排除區域（去光梯度）或遮罩範圍，畫成紅色疊在影像上。"""
@@ -1721,21 +2093,22 @@ class StudioPage(Page):
                                                                                    self.chain.scale(r.res) / s))
         self.image.set_overlay(masks.rasterize(strokes, (h, w), s), "#ff5050", s, 0.38)
 
-    def _show_mask_overlay(self) -> None:
+    def _show_mask_overlay(self, shown: ch.Result) -> None:
+        """看「遮罩」：這一步在快速層（拖曳中：互動層）真的用的那一張，不用另外算。"""
         step = self.current_step()
         if step is None:
             return
-        prev = self.chain.cached(self.selected - 1, "quick")
-        if prev is None:
-            return
-        tool = tools_mod.get(step.kind)
-        names = tool.target_layers(prev.state, step.layer)
-        img = ops.planes(prev.state.layers[names[0]])
-        linear = prev.state.phase.get(names[0]) == "linear"
-        s = self.chain.scale("quick")
-        m = masks.build(step.mask, img, linear, s, {})
-        if m is None:
-            m = np.ones(img.shape[-2:], np.float32)
+        r = self.chain.cached(self.selected, shown.res if shown.res in ch.SMALL else "quick")
+        m, s = (None, 1.0) if r is None else (r.views.get("mask"), self.chain.scale(r.res))
+        if m is None:                       # 整張（沒有遮罩），或這一步關著、沒算
+            prev = self.chain.cached(self.selected - 1, "quick")
+            names = tools_mod.get(step.kind).target_layers(prev.state, step.layer) if prev is not None else []
+            if not names:                   # 沒有星點層：這一步沒有作用，沒有範圍可以顯示
+                return
+            img, s = ops.planes(prev.state.layers[names[0]]), self.chain.scale("quick")
+            m = masks.build(step.mask, img, prev.state.phase.get(names[0]) == "linear", s, {})
+            if m is None:
+                m = np.ones(img.shape[-2:], np.float32)
         self.image.set_overlay(m, "#ff4040", s, 0.5)
 
     def _hovered(self, fx: float, fy: float) -> None:
@@ -1758,14 +2131,13 @@ class StudioPage(Page):
             self.set_summary(self._hover_text)
         elif self.image.has_image:
             z = round(self.image.current_zoom() * self.image.devicePixelRatioF() * 100)
-            res = self._result_for(self._view_index())
-            tag = "" if res is None else (str(T(" · 預覽", " · preview")) if res.res == "quick" else
-                                          str(T(" · 互動預覽", " · live preview")) if res.res == "inter" else
-                                          str(T(" · 完整解析度", " · full resolution")))
+            res = self._shown_res
+            tag = str({"quick": T(" · 預覽", " · preview"), "inter": T(" · 互動預覽", " · live preview"),
+                       "full": T(" · 完整解析度", " · full resolution")}.get(res, ""))
             if self.image.inset is not None:
                 tag += (str(T(" · 放大處是完整解析度", " · zoomed area at full resolution")) if self._region_auto
                         else str(T(" · 預覽區是完整解析度", " · preview area at full resolution")))
-            if res is not None and res.res != "full":
+            if res in ("quick", "inter"):
                 tag += (str(T(" · 統計：完整解析度", " · stats: full resolution"))
                         if self.chain.full_ready(self._view_index())
                         else str(T(" · 統計：預覽（出圖可能略有不同）", " · stats: preview (export may differ slightly)")))
@@ -1776,70 +2148,132 @@ class StudioPage(Page):
     def refresh(self) -> None:
         has = self.chain.source is not None
         self.center.setCurrentIndex(1 if has else 0)
-        self.export_btn.setEnabled(has)
-        self.project_btn.setEnabled(has)
+        self._update_export_btn()
         self.view_seg.setEnabled(has)
         self.refresh_view()
 
     # ------------------------------------------------------------------ 出圖
 
+    EXPORT_TEXT = {"idle": T("出圖", "Export"), "busy": T("取消出圖", "Cancel export"),
+                   "stopping": T("取消中…", "Cancelling…")}
+
+    def _update_export_btn(self) -> None:
+        """出圖按鈕：平常是「出圖」，正在出圖時是「取消出圖」。"""
+        job, b = self._export_job, self.export_btn
+        state = "idle" if job is None else "stopping" if job.cancelled.is_set() else "busy"
+        b.setText(str(self.EXPORT_TEXT[state]))
+        b.setEnabled(self.chain.source is not None if state == "idle" else state == "busy")
+        b.setToolTip(str(T("算完整解析度並存成 PNG／JPEG／TIFF／FITS（Ctrl+S）", "Render at full resolution and "
+                           "save as PNG/JPEG/TIFF/FITS (Ctrl+S)")) if job is None else
+                     str(T(f"正在出圖：{job.path.name}。按一下取消，不會留下檔案", f"Exporting {job.path.name}. Click to "
+                           "cancel; no file is left behind")))
+        kind = "prominent" if state == "idle" else ""
+        if b.property("kind") != kind:             # 取消不是主要動作：不用藍色
+            b.setProperty("kind", kind)
+            b.style().unpolish(b)
+            b.style().polish(b)
+
+    def _export_clicked(self) -> None:
+        if self._export_job is None:
+            self.ask_export()
+        else:
+            self.cancel_export()
+
+    def cancel_export(self) -> None:
+        job = self._export_job
+        if job is not None and not job.cancelled.is_set():
+            job.cancelled.set()
+            self._update_export_btn()
+            self.status_changed.emit()
+
     def ask_export(self) -> None:
-        if self.chain.source is None or not self.chain.steps:
+        src = self.chain.source
+        if src is None or not self.chain.steps:
+            return
+        if self._export_job is not None:         # Ctrl+S：不能當成取消
+            name = self._export_job.path.name
+            self.image.set_note(str(T(f"「{name}」還在出圖，存好後才能再出一張", f"Still exporting “{name}”; you can export "
+                                      "again when it's saved")), 5000)
             return
         dlg = ExportDialog(self, self.export_opts)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         self.export_opts = dlg.options()
         save_settings(studio_export=self.export_opts.__dict__)
-        src = self.chain.source
         default = src.paths[0].with_name(f"{src.paths[0].stem}_APU.{dlg.fmt()}")
         filt = {"png": "PNG (*.png)", "jpg": "JPEG (*.jpg)", "tif": "TIFF 16-bit (*.tif)",
                 "fits": "FITS 32-bit (*.fits)"}[dlg.fmt()]
         path, _ = QFileDialog.getSaveFileName(self, str(T("出圖", "Export")), str(default), filt)
         if not path:
             return
+        if self.chain.source is not src:         # 選檔名的時候別張圖剛好開好了：檔名是上一張的，不能照樣出
+            error(self, str(T("選檔名的時候畫面換成了別張影像，所以沒有出圖。請再按一次「出圖」。",
+                              "Another image finished opening while you were choosing the file name, so nothing was "
+                              "exported. Please press Export again.")))
+            return
         self._export(Path(path))
 
     def _export(self, path: Path) -> None:
-        if self._job is not None:
-            self._job.cancelled.set()
-        self._gen += 1
-        job = _Job(self._gen, len(self.chain.steps) - 1, "full")
-        self._job = job
-        steps = self.chain.snapshot()
-        opts, header, post = self.export_opts, self.chain.source.header, self.bridge.post
-        self._busy_since = time.time()
+        """在背景出圖，用自己的一份步驟鏈：這段時間可以繼續調、放大、開別張圖，存出來的還是按下去那時的樣子。"""
+        if self.chain.source is None or self._export_job is not None:
+            return
+        if self._job is not None and self._job.res == "full":
+            self._job.cancelled.set()            # 出圖也要算完整解析度：不同時算兩份
+        self._full_timer.stop()
+        job = self._export_job = _ExportJob(path, self.export_opts, self.chain.fork())
+        compose, post = self._unfinished_compose(), self.bridge.post
 
         def work() -> None:
+            c, cancel = job.chain, job.cancelled.is_set
             try:
-                r = self.chain.evaluate(len(steps) - 1, "full", steps, job.cancelled.is_set,
-                                        lambda f, s: post(("progress", job.gen, f * 0.95, s, "full")))
+                if compose is not None:          # 剛改了合成、畫面還沒換好：先照最新的合成好再出
+                    with self._compose_lock:
+                        ch.recompose(c.source, compose)
+                    c.source_changed()
+                r = c.evaluate_export(cancel, lambda f, _s: post(("export_progress", job, f * 0.95)))
                 disp = ch.display_of(r.state)
                 lin = ops.planes(r.state.layers.get("main", disp))
-                export.save(disp, path, opts, header, lin, export.wb_cards(r.state.notes))
-                post(("result", job.gen, r))
-                post(("exported", path.name))
+                export.save(disp, path, job.opts, c.export_header(), lin, export.wb_cards(r.state.notes), cancel)
+                post(("exported", job, r))
             except Cancelled:
-                post(("cancelled", job.gen))
-            except Exception:  # noqa: BLE001
-                post(("error", job.gen, traceback.format_exc()))
+                post(("export_cancelled", job))
+            except Exception as exc:  # noqa: BLE001
+                post(("export_failed", job, exc, traceback.format_exc()))
 
         self._spawn(work, "studio-export")
-        self.set_status(lambda: str(T(f"出圖中：{path.name}…", f"Exporting {path.name}…")), 0.0)
-        self.bridge.event.connect(self._exported_once)
+        self._update_export_btn()
+        self.status_changed.emit()
+        self.rail_changed.emit()
 
-    def _exported_once(self, ev: tuple) -> None:
-        if ev[0] == "exported":
-            name = ev[1]
-            self.set_status(lambda: str(T(f"已出圖：{name}", f"Exported {name}")), None)
-            try:
-                self.bridge.event.disconnect(self._exported_once)
-            except (RuntimeError, TypeError):
-                pass
+    def _export_ended(self, kind: str, job: _ExportJob, what=None, trace: str = "") -> None:
+        """出圖結束（存好、取消、失敗）：一定告訴使用者結果；完整解析度算好的收回來，預覽不用再算一次。"""
+        self._export_job = None
+        name = job.path.name
+        text = {"exported": T(f"已出圖：{name}", f"Exported {name}"),
+                "export_cancelled": T(f"已取消出圖：{name}（沒有存檔）", f"Export cancelled: {name} (nothing saved)"),
+                "export_failed": T(f"出圖失敗：{name}", f"Export failed: {name}")}[kind]
+        self._update_export_btn()
+        if kind == "exported" and self.chain.adopt(job.chain):
+            self.has_result = True
+            self.refresh_view()
+        self.set_status(lambda: str(text), None)
+        self.rail_changed.emit()
+        self.image.set_note(str(text), 8000)
+        if self._job is None and not self._quick_timer.isActive():
+            self._request("quick", quiet=True)   # 預覽改用出圖量的統計；完整解析度還沒算的話接著排
+        if kind == "exported":
+            perflog.record({"res": "export", "index": what.index, "wall": round(time.time() - job.started, 3),
+                            "steps": [[k, round(sec, 3)] for _i, k, sec in what.timings]})
+        elif kind == "export_failed":
+            log = errorlog.write(f"出圖：\n{trace}")
+            error(self, f"{text}\n\n{_reason(what, log)}", details="" if isinstance(what, OSError) else trace)
 
     def rebuild(self) -> None:
+        old = getattr(self, "image", None)
         super().rebuild()
-        self.refresh_view()
+        if old is not None and old.has_image:       # 換語言：放大的位置、選到一半的工具都留著
+            self.image.zoom, self.image.cx, self.image.cy, self.image.split = old.zoom, old.cx, old.cy, old.split
+        self._set_tool(self._tool_mode)
 
 
 class ExportDialog(QDialog):
@@ -1850,12 +2284,14 @@ class ExportDialog(QDialog):
         form = QFormLayout(self)
         form.setContentsMargins(18, 16, 18, 14)
         form.setVerticalSpacing(10)
-        self.format = QComboBox()
-        for key, text in (("png", "PNG（8-bit）"), ("jpg", "JPEG"), ("tif", "TIFF（16-bit）"),
-                          ("fits", "FITS（32-bit）")):
+        self.format = ComboBox()
+        for key, text in (("png", "PNG" + bracket("8-bit")), ("jpg", "JPEG"), ("tif", "TIFF" + bracket("16-bit")),
+                          ("fits", "FITS" + bracket("32-bit"))):
             self.format.addItem(text, key)
+        self.opts = opts
+        self.format.setCurrentIndex(max(0, self.format.findData(opts.fmt)))
         form.addRow(str(T("格式", "Format")), self.format)
-        self.size = QComboBox()
+        self.size = ComboBox()
         for v, text in ((0, str(T("原尺寸", "Original size"))), (4096, "4096 px"), (2048, str(T("2048 px（社群）",
                                                                                                 "2048 px (social)"))),
                         (1600, "1600 px"), (1080, "1080 px")):
@@ -1871,7 +2307,7 @@ class ExportDialog(QDialog):
         self.text = QLineEdit(opts.watermark)
         self.text.setPlaceholderText(str(T("例如：© 你的名字", "e.g. © Your Name")))
         form.addRow(str(T("浮水印", "Watermark")), self.text)
-        self.position = QComboBox()
+        self.position = ComboBox()
         for k, t in (("br", T("右下", "Bottom right")), ("bl", T("左下", "Bottom left")), ("tr", T("右上", "Top right")),
                      ("tl", T("左上", "Top left"))):
             self.position.addItem(str(t), k)
@@ -1891,9 +2327,66 @@ class ExportDialog(QDialog):
         return self.format.currentData()
 
     def options(self) -> export.ExportOptions:
-        return export.ExportOptions(long_side=int(self.size.currentData()), sharpen=float(self.sharpen.get()),
-                                    icc=bool(self.icc.get()), watermark=self.text.text(),
-                                    position=self.position.currentData(), opacity=float(self.opacity.get()))
+        return replace(self.opts, fmt=self.fmt(), long_side=int(self.size.currentData()),
+                       sharpen=float(self.sharpen.get()), icc=bool(self.icc.get()), watermark=self.text.text(),
+                       position=self.position.currentData(), opacity=float(self.opacity.get()))
+
+
+def _averaged_note(src: ch.Source) -> str | None:
+    """幾張彩色影像一起開：各自平均成單色才合成，多半不是使用者要的。"""
+    if not src.averaged:
+        return None
+    names = [src.paths[i].name for i in src.averaged]
+    zh = "、".join(names[:3]) + (f" 等 {len(names)} 張" if len(names) > 3 else "")
+    en = ", ".join(names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
+    return str(T(f"{zh} 是彩色影像：幾張一起開會各自平均成單色再合成。要處理彩色影像，請一次開一張",
+                 f"Opened together, colour images are averaged to mono before being combined: {en}. To process a colour "
+                 "image, open it on its own"))
+
+
+def _compose_notes(src: ch.Source) -> list[str]:
+    """合成卡片上要提醒的事。"""
+    out = [_averaged_note(src)] if src.averaged else []
+    spare = mix.unused_luminance(src.compose)
+    if spare:
+        names = [src.paths[i].name for i in spare if i < len(src.paths)]
+        out.append(str(T(f"亮度（L）只用第一張，這幾張沒有用到：{'、'.join(names)}。要一起用的話，先疊成一張再開",
+                         f"Only the first luminance (L) image is used; not used: {', '.join(names)}. To use them all, stack "
+                         "them into one image first")))
+    return out
+
+
+def _failed_step(exc: Exception) -> str:
+    """計算出錯的那句話：哪一步（chain.evaluate 記在例外上）、畫面現在是什麼。"""
+    kind = getattr(exc, "step_kind", None)
+    if kind is None:
+        return str(T("計算時出錯，畫面還是上一次的結果。", "Something went wrong while computing; the image still shows the "
+                                             "previous result."))
+    name = tools_mod.get(kind).title
+    return str(T(f"「{name.zh}」這一步出錯，畫面還是上一次的結果。先把它關掉可以繼續做別的。",
+                 f"“{name.en}” failed, so the image still shows the previous result. You can turn that step off and keep "
+                 "working."))
+
+
+def _reason(exc: Exception, log: Path | None = None) -> str:
+    """出圖、存專案、開檔失敗的原因與怎麼辦；想不到的錯誤附上錯誤訊息與紀錄檔的位置。"""
+    if isinstance(exc, MemoryError):
+        return str(T("記憶體不夠。先關掉其他程式再試一次。", "Not enough memory. Close other programs and try again."))
+    if isinstance(exc, OSError):
+        if exc.errno == errno.ENOSPC:
+            return str(T("磁碟空間不夠。清出空間或換一個磁碟再試一次。", "The disk is full. Free some space or choose "
+                                                               "another drive and try again."))
+        if isinstance(exc, PermissionError):
+            return str(T("這個檔案不能用：它可能正開在別的程式，或資料夾沒有權限。關掉那個程式，或換個資料夾再試一次。",
+                         "Can't access this file: it may be open in another program, or the folder is protected. Close "
+                         "that program or choose another folder and try again."))
+        if isinstance(exc, FileNotFoundError):
+            return str(T("找不到檔案或資料夾（可能搬走了，或外接硬碟沒接上）。確認位置再試一次。",
+                         "The file or folder can't be found (moved, or the external drive is disconnected). Check the "
+                         "location and try again."))
+    # 我們自己寫的說明（XISFError 這類）直接給人看，其他的加上錯誤種類方便回報
+    text = str(exc) if isinstance(exc, ValueError) and str(exc) else f"{type(exc).__name__}: {exc}"
+    return text + (str(T(f"\n\n詳細內容記在：\n{log}", f"\n\nDetails were saved to:\n{log}")) if log else "")
 
 
 __all__ = ["StudioPage", "os"]

@@ -20,6 +20,8 @@ from scipy import ndimage
 
 from apu_processing import api as papi
 
+from ..i18n import T
+
 # 角色（使用者看得到的清單順序）與換成這個角色時的預設顏色
 ROLES = ("R", "G", "B", "L", "Ha", "OIII", "SII", "other")
 ROLE_COLOURS: dict[str, tuple[float, float, float]] = {
@@ -156,7 +158,13 @@ def label(compose: dict | None) -> str:
     if not compose:
         return ""
     p = compose.get("preset", "")
-    return p if p != CUSTOM else "Custom"
+    return p if p != CUSTOM else str(T("自訂", "Custom"))
+
+
+def unused_luminance(compose: dict | None) -> list[int]:
+    """設成亮度（L）但沒有用到的是第幾張：只用第一張 L（mix）。"""
+    lum = [c[1] for c in (compose or {}).get("channels", []) if c[0] == LUMINANCE and c[1] >= 0 and c[2] > 0]
+    return lum[1:]
 
 
 # ---------------------------------------------------------------------- 尺寸
@@ -172,7 +180,10 @@ def same_size(planes: list[np.ndarray], names: list[str]) -> list[np.ndarray]:
             continue
         ry, rx = shape[0] / p.shape[0], shape[1] / p.shape[1]
         if abs(ry / rx - 1) > SIZE_TOLERANCE:
-            raise ValueError(f"{name}: {p.shape[1]}×{p.shape[0]} ≠ {shape[1]}×{shape[0]}")
+            raise ValueError(str(T(f"{name} 是 {p.shape[1]}×{p.shape[0]}，跟其他張（{shape[1]}×{shape[0]}）的長寬比不同，"
+                                   "不能合在一起",
+                                   f"{name} is {p.shape[1]}×{p.shape[0]}; its aspect ratio differs from the others "
+                                   f"({shape[1]}×{shape[0]}), so they can't be combined")))
         out.append(resize(p, shape))
     return out
 

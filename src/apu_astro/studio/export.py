@@ -4,17 +4,19 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from . import ops
+from .tools import Cancelled
 
 
 @dataclass
 class ExportOptions:
+    fmt: str = "png"               # 上次選的格式（png／jpg／tif／fits）；存檔時照檔名的副檔名
     long_side: int = 0             # 0＝原尺寸
     sharpen: float = 0.3           # 縮圖後的輸出銳化（0–1）
     icc: bool = True               # 嵌入 sRGB 描述檔
@@ -23,6 +25,19 @@ class ExportOptions:
     opacity: float = 0.6
     size: float = 0.025            # 字高占長邊的比例
     jpeg_quality: int = 95
+
+    @classmethod
+    def from_dict(cls, data: object) -> ExportOptions:
+        """設定檔存的選項；型別不對的欄位用預設值。"""
+        keep = {}
+        for f in fields(cls):
+            v = data.get(f.name) if isinstance(data, dict) else None
+            if f.type in ("int", "float"):
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    keep[f.name] = int(v) if f.type == "int" else float(v)
+            elif isinstance(v, bool if f.type == "bool" else str):
+                keep[f.name] = v
+        return cls(**keep)
 
 
 def _srgb_profile() -> bytes | None:
@@ -51,13 +66,18 @@ def _sharpen(p: np.ndarray, amount: float) -> np.ndarray:
     return np.clip(p + detail[None] * amount * 1.5, 0, 1)
 
 
+# 浮水印的字型：有中文的排前面（Windows 的微軟正黑體；Mac 的蘋方，新版 macOS 不一定找得到，再試冬青黑、華文黑體、Arial Unicode）
+FONTS = ("msjh.ttc", "msjhbd.ttc", "PingFang.ttc", "Hiragino Sans GB.ttc", "STHeiti Medium.ttc", "Arial Unicode.ttf",
+         "arial.ttf", "DejaVuSans.ttf")
+
+
 def _font(px: int):
-    for name in ("msjh.ttc", "msjhbd.ttc", "arial.ttf", "PingFang.ttc", "DejaVuSans.ttf"):
+    for name in FONTS:
         try:
             return ImageFont.truetype(name, px)
         except OSError:
             continue
-    return ImageFont.load_default()
+    return ImageFont.load_default(px)          # 沒給大小的話不管圖多大都是 10 px
 
 
 def _watermark(p: np.ndarray, o: ExportOptions) -> np.ndarray:
@@ -115,7 +135,8 @@ def wb_cards(notes: dict | None) -> list[tuple[str, object, str]]:
 
 
 def save(display: np.ndarray, path: Path, o: ExportOptions, header=None, linear: np.ndarray | None = None,
-         extra: list | None = None) -> None:
+         extra: list | None = None, cancel=lambda: False) -> None:
+    """先寫到旁邊的暫存檔，寫完才換成正式的檔名：失敗或取消（cancel）時不留半個檔案，要蓋掉的舊檔也還在。"""
     path = Path(path)
     suffix = path.suffix.lower()
     tmp = path.with_name(f".{path.stem}.saving{path.suffix}")
@@ -147,6 +168,8 @@ def save(display: np.ndarray, path: Path, o: ExportOptions, header=None, linear:
                     img.save(tmp, "JPEG", quality=o.jpeg_quality, subsampling=0, **kw)
                 else:
                     img.save(tmp, "PNG", **kw)
+        if cancel():
+            raise Cancelled()
         tmp.replace(path)
     except Exception:
         tmp.unlink(missing_ok=True)

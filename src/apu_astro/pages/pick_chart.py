@@ -9,8 +9,8 @@ import numpy as np
 import pyqtgraph as pg
 from astro_light_selector.i18n import tr as ptr
 from astro_light_selector.selector import Decision
-from PySide6.QtCore import QPointF, Qt, Signal
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetricsF
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 from ..theme import D, fonts
@@ -39,6 +39,34 @@ def _robust_limits(y: np.ndarray) -> tuple[float, float] | None:
     return float(lo), float(hi)
 
 
+class GroupAxis(pg.AxisItem):
+    """最上面一格的上緣：標每一組的名稱，從那一組的第一張開始。畫在格子外面，不會蓋住點；一組很窄時用省略號，不會疊在一起。"""
+
+    def __init__(self, names: list[tuple[int, str]], count: int, font: QFont):
+        super().__init__("top")
+        self.names, self.count, self.name_font = names, count, font     # names：(第一張的位置, 組名)
+        self.setHeight(round(QFontMetricsF(font).height()) + 3)
+
+    def placed(self) -> list[tuple[QRectF, str]]:
+        """每個組名畫在哪裡、畫什麼字（省略過的）。"""
+        x0, x1 = self.range
+        w, h = self.size().width(), self.size().height()
+        fm, out = QFontMetricsF(self.name_font), []
+        for k, (i, name) in enumerate(self.names):
+            end = self.names[k + 1][0] if k + 1 < len(self.names) else self.count
+            left, right = ((v - 0.5 - x0) / ((x1 - x0) or 1.0) * w for v in (i, end))
+            rect = QRectF(max(0.0, left) + 3, 0, min(w, right) - max(0.0, left) - 6, h)
+            if rect.width() > fm.horizontalAdvance("…"):
+                out.append((rect, fm.elidedText(name, Qt.TextElideMode.ElideRight, rect.width())))
+        return out
+
+    def paint(self, p, _option, _widget) -> None:
+        p.setPen(QColor(D.secondary))
+        p.setFont(self.name_font)
+        for rect, text in self.placed():
+            p.drawText(rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
+
+
 class TrendChart(QWidget):
     clicked = Signal(int)          # 點到的那一張在 self.ordered 裡的位置
 
@@ -57,8 +85,8 @@ class TrendChart(QWidget):
         self.hover.setFont(fonts().ui(8.5))
         self.hover.hide()
         self.ordered: list[Decision] = []
-        self._group_labels: list[tuple[pg.TextItem, int]] = []
         self.plots: list[pg.PlotItem] = []
+        self.group_axis: GroupAxis | None = None
         self.cursor_lines: list[pg.InfiniteLine] = []
         self.glw.scene().sigMouseMoved.connect(self._moved)
         self.glw.scene().sigMouseClicked.connect(self._clicked)
@@ -67,8 +95,7 @@ class TrendChart(QWidget):
 
     def set_data(self, decisions: list[Decision], thresholds: dict[str, float] | None) -> None:
         self.glw.clear()
-        self.plots, self.cursor_lines = [], []
-        self._group_labels: list[tuple[pg.TextItem, int]] = []
+        self.plots, self.cursor_lines, self.group_axis = [], [], None
         self.hover.hide()
         # 先依分組、再依時間，同組連在一起（LRGB 輪流拍時才不會切得零零碎碎）
         ordered = sorted(decisions, key=lambda d: (d.group, d.metrics.date_obs or "", d.metrics.file))
@@ -83,9 +110,13 @@ class TrendChart(QWidget):
         n_keep = int(keep.sum())
         title = ptr("plot.title", n=len(ordered), keep=n_keep, reject=len(ordered) - n_keep)
         self.glw.addLabel(title, row=0, col=0, color=D.label, size="10pt")
+        starts = [i for i, d in enumerate(ordered) if i == 0 or d.group != ordered[i - 1].group]
+        if any(d.group for d in ordered):
+            self.group_axis = GroupAxis([(i, ordered[i].group) for i in starts], len(ordered), self._tick_font)
         first: pg.PlotItem | None = None
         for row, key in enumerate(panels, start=1):
-            p = self.glw.addPlot(row=row, col=0)
+            top = {"axisItems": {"top": self.group_axis}} if first is None and self.group_axis is not None else {}
+            p = self.glw.addPlot(row=row, col=0, **top)
             self._style(p, ptr(f"plot.{key}"), last=row == len(panels))
             p.setMouseEnabled(x=True, y=False)
             if first is None:
@@ -101,33 +132,13 @@ class TrendChart(QWidget):
             p.addItem(line, ignoreBounds=True)
             self.cursor_lines.append(line)
             self.plots.append(p)
-        # 換組的地方畫分隔線，最上面一格標組名
-        for i in range(len(ordered)):
-            if i > 0 and ordered[i].group != ordered[i - 1].group:
-                for p in self.plots:
-                    p.addItem(pg.InfiniteLine(pos=i - 0.5, angle=90, pen=pg.mkPen(D.separator_strong, width=1)),
-                              ignoreBounds=True)
-            if ordered[i].group and (i == 0 or ordered[i].group != ordered[i - 1].group):
-                t = pg.TextItem(ordered[i].group, color=D.secondary, anchor=(0, 0))
-                t.setFont(self._tick_font)
-                self.plots[0].addItem(t, ignoreBounds=True)
-                t.setPos(i, self.plots[0].viewRange()[1][1])
-                t.setZValue(5)
-                self._group_labels.append((t, i))
+        # 換組的地方畫分隔線（組名在最上面一格的上緣：GroupAxis）
+        for i in starts[1:]:
+            for p in self.plots:
+                p.addItem(pg.InfiniteLine(pos=i - 0.5, angle=90, pen=pg.mkPen(D.separator_strong, width=1)),
+                          ignoreBounds=True)
         if first is not None:
             first.setXRange(-1, len(ordered), padding=0)
-            first.sigRangeChanged.connect(self._reposition_labels)
-        self._reposition_labels()
-
-    def _reposition_labels(self, *_args) -> None:
-        if not self.plots:
-            return
-        top = self.plots[0].viewRange()[1][1]
-        for t, i in self._group_labels:
-            try:
-                t.setPos(i, top)
-            except RuntimeError:
-                pass
 
     def _style(self, p: pg.PlotItem, title: str, last: bool) -> None:
         p.showGrid(x=True, y=True, alpha=0.12)

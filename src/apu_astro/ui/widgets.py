@@ -12,9 +12,9 @@ from typing import Any
 
 from PySide6.QtCore import (Property, QEasingCurve, QEvent, QPoint, QPointF, QPropertyAnimation, QRect, QRectF, QSize,
                             Qt, QTimer, QVariantAnimation, Signal)
-from PySide6.QtGui import QColor, QFontMetrics, QMouseEvent, QPainter, QPainterPath, QPaintEvent, QPen
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea,
-                               QSizePolicy, QSlider, QVBoxLayout, QWidget)
+from PySide6.QtGui import QColor, QFontMetrics, QMouseEvent, QPainter, QPainterPath, QPaintEvent, QPen, QTextCursor
+from PySide6.QtWidgets import (QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
+                               QPushButton, QScrollArea, QSizePolicy, QSlider, QVBoxLayout, QWidget)
 
 from ..i18n import tr
 from ..theme import D, fonts
@@ -52,6 +52,25 @@ def label(text: str = "", color: str = D.label, size: float = 9, bold: bool = Fa
     lb.setStyleSheet(f"color: {color}; background: transparent;")
     lb.setWordWrap(wrap)
     return lb
+
+
+class ElidedLabel(QLabel):
+    """一行字，放不下時用省略號、整句放在提示裡。寬度由外面決定，不會把外面撐寬。"""
+
+    def __init__(self, text: str, color: str = D.label, size: float = 9, bold: bool = False):
+        super().__init__(text)
+        self.full = text
+        self.setFont(fonts().ui(size, bold))
+        self.setStyleSheet(f"color: {color}; background: transparent;")
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+
+    def resizeEvent(self, e) -> None:  # noqa: N802
+        super().resizeEvent(e)
+        shown = self.fontMetrics().elidedText(self.full, Qt.TextElideMode.ElideRight, self.width())
+        if shown != self.text():
+            self.setText(shown)
+        self.setToolTip("" if shown == self.full else self.full)
 
 
 def hline(color: str = D.separator) -> QFrame:
@@ -298,16 +317,38 @@ class _ValueLabel(QLabel):
             self.clicked.emit()
 
 
+class Slider(QSlider):
+    """橫的滑桿。滾輪一律交給外面捲面板：以前滑鼠剛好停在滑桿上，捲一格參數就默默變了（拖完還留著焦點，更容易中）。
+    微調用左右鍵。"""
+
+    def __init__(self):
+        super().__init__(Qt.Orientation.Horizontal)
+
+    def wheelEvent(self, e) -> None:  # noqa: N802
+        e.ignore()
+
+
+class ComboBox(QComboBox):
+    """下拉選單。滾輪一樣交給外面，不換選項（打開的清單照樣可以捲）。"""
+
+    def wheelEvent(self, e) -> None:  # noqa: N802
+        e.ignore()
+
+
 class ParameterSlider(QWidget):
     """滑桿列：標題、目前的值（等寬數字，點一下可以直接輸入）、滑桿。
 
-    fmt：值 → 顯示文字。step：滑桿的最小單位。parse_scale：輸入的數字要乘多少才是 Var 的值（例如顯示 % 時是 1）。
+    fmt：值 → 顯示文字；輸入的數字跟顯示的同一個單位（值是 0–1、顯示 90% 時，輸入 85 或 85% 都是 0.85）。
+    step：滑桿的最小單位。
     """
 
     def __init__(self, title: str, var: Var, lo: float, hi: float, fmt: Callable[[float], str],
                  step: float = 1.0, tooltip: str | None = None, editable: bool = True):
         super().__init__()
         self.var, self.lo, self.hi, self.fmt, self.step = var, lo, hi, fmt, step
+        shown = _NUMBER.search(fmt(float(hi)))
+        # 顯示的數字是值的幾倍：0–1 的值用百分比顯示時是 100，其他是 1
+        self.scale = 100 if "%" in fmt(float(hi)) and shown and abs(float(shown.group()) - hi * 100) < 1 else 1
         self.n = max(1, round((hi - lo) / step))
         self._editing = False
         lay = QVBoxLayout(self)
@@ -335,7 +376,7 @@ class ParameterSlider(QWidget):
         head.addWidget(self.value)
         head.addWidget(self.edit)
         lay.addLayout(head)
-        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider = Slider()
         self.slider.setRange(0, self.n)
         self.slider.setCursor(Qt.CursorShape.PointingHandCursor)
         self.slider.valueChanged.connect(self._moved)
@@ -378,7 +419,7 @@ class ParameterSlider(QWidget):
         if not self.slider.isEnabled():
             return
         self._editing = True
-        self.edit.setText(f"{float(self.var.get()):g}")
+        self.edit.setText(f"{round(float(self.var.get()) * self.scale, 6):g}")
         self.value.hide()
         self.edit.show()
         self.edit.setFocus()
@@ -392,7 +433,7 @@ class ParameterSlider(QWidget):
         self.edit.hide()
         self.value.show()
         if m:
-            v = float(m.group().replace(",", "."))
+            v = float(m.group().replace(",", ".")) / self.scale
             v = min(max(v, self.lo), self.hi)
             v = self.lo + round((v - self.lo) / self.step) * self.step
             cur = self.var.get()
@@ -630,18 +671,30 @@ def side_splitter(content: QWidget, panel: QWidget, key: str, min_width: int, le
     sizes.append(width_of(key, min_width))
     sp.setSizes(sizes)
 
-    def moved(_pos: int, _index: int) -> None:
+    def save() -> None:
         widths = dict(load_settings().get("panel_widths") or {})
         for w, k, _lo in sides:
             widths[k] = int(sp.sizes()[sp.indexOf(w)])
         save_settings(panel_widths=widths)
 
-    sp.splitterMoved.connect(moved)
+    later = delayed(sp, 400, save)            # 拖曳中每動一下都會來：停手才存一次
+    sp.splitterMoved.connect(lambda _pos, _index: later.start())
     return sp
 
 
+class _PanelBody(QWidget):
+    """右側面板的內容。要重排（群組展開、多了幾列、文字變長）時通知一聲。"""
+
+    changed = Signal()
+
+    def event(self, e: QEvent) -> bool:
+        if e.type() == QEvent.Type.LayoutRequest:
+            self.changed.emit()
+        return super().event(e)
+
+
 class Inspector(QScrollArea):
-    """右側面板：一疊 PanelGroup，放不下就捲動。寬度由 side_splitter 管（可以拖曳）。"""
+    """右側面板：一疊 PanelGroup，放不下就捲動。寬度由 side_splitter 管（可以拖曳），但不會比內容窄。"""
 
     def __init__(self) -> None:
         super().__init__()
@@ -650,17 +703,23 @@ class Inspector(QScrollArea):
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setStyleSheet(f"QScrollArea {{ background: {D.chrome}; border: none; border-left: 1px solid {D.separator}; }}")
-        inner = QWidget()
+        inner = _PanelBody()
         inner.setStyleSheet(f"background: {D.chrome};")
         self.lay = QVBoxLayout(inner)
         self.lay.setContentsMargins(10, 10, 10, 10)
         self.lay.setSpacing(8)
         self.lay.addStretch(1)
         self.setWidget(inner)
+        inner.changed.connect(delayed(self, 0, self._fit).start)
 
     def add(self, group: QWidget) -> QWidget:
         self.lay.insertWidget(self.lay.count() - 1, group)
         return group
+
+    def _fit(self) -> None:
+        """面板至少跟內容一樣寬：不能左右捲，窄了右邊的開關、數值會被切掉，看不到也按不到（英文字比較長）。"""
+        need = self.widget().minimumSizeHint().width() + self.verticalScrollBar().sizeHint().width() + 1
+        self.setMinimumWidth(max(D.panel_width, min(PANEL_MAX, need)))
 
 
 # ---------------------------------------------------------------------- 歡迎畫面
@@ -741,8 +800,36 @@ def warn(parent: QWidget | None, text: str, title: str = "APU Astro") -> None:
     _box(parent, QMessageBox.Icon.Warning, text, title).exec()
 
 
-def error(parent: QWidget | None, text: str, title: str = "APU Astro") -> None:
-    _box(parent, QMessageBox.Icon.Critical, text, title).exec()
+def error(parent: QWidget | None, text: str, title: str = "APU Astro", details: str = "") -> None:
+    """details：給回報問題用的詳細內容（一大串英文），按「顯示詳細」才看得到。"""
+    box = _box(parent, QMessageBox.Icon.Critical, text, title)
+    if details:
+        _add_details(box, details)
+    box.exec()
+
+
+def _add_details(box: QMessageBox, details: str) -> None:
+    more = box.addButton(tr("btn.details"), QMessageBox.ButtonRole.ActionRole)
+    ok = box.addButton(tr("btn.ok"), QMessageBox.ButtonRole.AcceptRole)
+    ok.setProperty("kind", "prominent")
+    box.setDefaultButton(ok)
+    box.setEscapeButton(ok)
+    view = QPlainTextEdit(details.strip())
+    view.setReadOnly(True)
+    view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+    view.setMinimumSize(620, 220)
+    view.hide()
+    grid = box.layout()
+    grid.addWidget(view, grid.rowCount(), 0, 1, grid.columnCount())
+
+    def toggle() -> None:
+        show = view.isHidden()
+        view.setVisible(show)
+        more.setText(tr("btn.details.hide" if show else "btn.details"))
+        view.moveCursor(QTextCursor.MoveOperation.End)       # 真正的原因在最後面
+
+    more.clicked.disconnect()               # QMessageBox 的按鍵按了就會關掉對話框：這一顆不要
+    more.clicked.connect(toggle)
 
 
 def short_path(path: str, limit: int = 44) -> str:

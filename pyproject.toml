@@ -5,7 +5,7 @@ description = "APU Astro：挑片（APU Pick）、疊圖（APU Photons）、後�
 requires-python = ">=3.10"
 license = {text = "MIT"}
 # 三個原本的專案用 editable 安裝本機的 repo（見 README），這裡只列整合版自己用到的
-dependencies = ["PySide6>=6.7", "pyqtgraph>=0.13", "numpy>=1.26", "pillow>=10",
+dependencies = ["PySide6>=6.7", "pyqtgraph>=0.13", "numpy>=1.26", "pillow>=10.1",
                 "apu-pick", "apu-photons", "apu-processing"]
 
 [project.optional-dependencies]

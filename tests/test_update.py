@@ -82,19 +82,13 @@ def test_error_log_and_hook(tmp_path, monkeypatch):
 
 def test_settings_are_written_atomically(monkeypatch):
     """寫到一半失敗：原本的設定還在，不留暫存檔。"""
-    from pathlib import Path
-
     from apu_astro import settings
     save_settings(marker="kept")
-    real = Path.write_text
 
-    def broken(self, *a, **k):
-        if self.name.endswith(".tmp"):
-            real(self, "{ half", encoding="utf-8")
-            raise OSError("disk full")
-        return real(self, *a, **k)
+    def full(_fd):
+        raise OSError("disk full")
 
-    monkeypatch.setattr(Path, "write_text", broken)
+    monkeypatch.setattr(settings.os, "fsync", full)
     save_settings(marker="lost")
     monkeypatch.undo()
     assert load_settings()["marker"] == "kept"

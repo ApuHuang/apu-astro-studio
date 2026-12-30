@@ -16,11 +16,11 @@ from PySide6.QtWidgets import (QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLab
 
 from . import __version__, icons, update
 from .i18n import APP_NAME, get_language, set_language, tr
-from .pages.base import Page
+from .pages.base import PROJECT_SUFFIX, Page
 from .settings import load_settings, save_settings
 from .theme import D, dark_title_bar, fonts
 from .ui.var import Var
-from .ui.widgets import Badge, Segmented, ask_yes_no, label
+from .ui.widgets import Badge, Segmented, ask_yes_no, info, label
 from .ui.worker import Bridge, run_thread
 
 STEPS = ("pick", "stack", "process")
@@ -366,9 +366,8 @@ class MainWindow(QMainWindow):
         page.set_status(lambda n=len(paths): tr("sent.stack", n=n))
 
     def send_to_process(self, recipe: Path) -> None:
-        page = self.page("process")
-        page.open_paths([recipe])
-        self.step.set("process")
+        self.step.set("process")             # 先換頁：後製那邊有沒存的步驟時，要看得到是哪一張
+        self.page("process").open_paths([recipe])
 
     def open_paths(self, paths: list[Path]) -> None:
         """拖進視窗的檔案：交給目前這一步（疊圖頁收到 recipe 是載入疊圖設定，後製頁收到是開它的 master）。"""
@@ -376,8 +375,8 @@ class MainWindow(QMainWindow):
             self.current_page().handle_drop(paths)
 
     def open_startup(self, paths: list[Path]) -> None:
-        """命令列（或拖到 exe 上）的檔案：疊圖紀錄交給後製，其他交給上次停留的那一步。"""
-        if any(p.name.endswith(".recipe.json") for p in paths):
+        """命令列（或拖到 exe 上）的檔案：疊圖紀錄、專案檔交給後製，其他交給上次停留的那一步。"""
+        if any(p.name.endswith((".recipe.json", PROJECT_SUFFIX)) for p in paths):
             self.step.set("process")
         self.open_paths(paths)
 
@@ -390,9 +389,10 @@ class MainWindow(QMainWindow):
     def _language_clicked(self, lang: str) -> None:
         if lang == get_language():
             return
-        busy = [k for k, p in self.pages.items() if p.is_busy()]
+        busy = [p for p in self.pages.values() if not p.can_rebuild()]
         if busy:  # 執行中不換：重建介面會打斷進度顯示
             self.lang_var.set(get_language())
+            info(self, tr("busy.language", step=tr(f"step.{busy[0].key}")))
             return
         set_language(lang)
         save_settings(language=lang)
@@ -493,11 +493,15 @@ class MainWindow(QMainWindow):
         self.open_paths(paths)
 
     def closeEvent(self, e: QCloseEvent) -> None:  # noqa: N802
-        busy = [tr(f"step.{k}") for k, p in self.pages.items() if p.is_busy()]
+        busy = [tr(f"step.{k}") for k, p in self.pages.items() if p.has_work()]
         if busy and not ask_yes_no(self, tr("close.confirm", steps=tr("close.sep").join(busy))):
             e.ignore()
             return
-        save_settings(geometry=[self.width(), self.height()], maximized=self.isMaximized())
+        if not all(p.may_close() for p in list(self.pages.values())):
+            e.ignore()
+            return
+        size = (self.normalGeometry() if self.isMaximized() or self.isFullScreen() else self.geometry()).size()
+        save_settings(geometry=[size.width(), size.height()], maximized=self.isMaximized())
         for page in self.pages.values():
             page.close_page()
         e.accept()
