@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import sys
+import types
+
 import numpy as np
 import pytest
 from conftest import pump
@@ -43,6 +46,8 @@ def broken_gpu(monkeypatch):
     monkeypatch.setattr(backend, "_checked", True)
     monkeypatch.setattr(backend, "_cupy", card)
     monkeypatch.setattr(backend, "free", lambda: None)
+    for name in ("cupyx", "cupyx.scipy", "cupyx.scipy.ndimage"):           # 沒裝 CuPy 的電腦（GitHub 的主機）也測得到
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
     return card
 
 
