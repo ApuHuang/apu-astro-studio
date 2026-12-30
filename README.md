@@ -117,8 +117,9 @@ matplotlib 只是打包時要有（astropy 的打包規則會載入它的繪圖�
 - `release` 留空：打包選的那個分支，zip 在那次執行頁面最下面的 Artifacts，拿來試用
 
 GitHub 的 Windows 主機沒有 NVIDIA 顯示卡，打包後的測試只跑得到 CPU。**草稿公開之前，要在有 NVIDIA 顯示卡的電腦上補跑一次**：
-下載 Windows 的 zip、解壓縮，在 `APUAstro.exe` 那個資料夾開 PowerShell 執行下面幾行。`D:\light` 換成自己的資料夾，
-裡面只放 light，10 張左右就夠（不要混進 dark、flat：每個檔案都會量星點，量不到就算失敗）。
+下載 Windows 的 zip、解壓縮，在 `APUAstro.exe` 那個資料夾開 PowerShell 執行下面幾行。`D:\light` 換成自己的資料夾：
+放 10 張左右的 light，再加同一組的 dark（放在同一層，不要放子資料夾），才測得到用顯示卡建 master dark。
+每個檔案都會量星點，量不到就算失敗；dark 的熱點太少時會卡在這裡，那就只放 light。
 
 ```powershell
 $out = New-Item -ItemType Directory "$env:TEMP\apu-smoke-$(Get-Random)"
@@ -130,7 +131,7 @@ Get-Content "$out\smoke.txt" -Encoding UTF8
 ```
 
 結果要以 `ok` 開頭，而且有 `gpu:frames=張數`。出現 `gpu=none(…)` 就是沒有用到顯示卡，括號裡是原因。
-疊好的圖和其他輸出都在 `$out`，看完可以整個刪掉。
+有放 dark 的話，再確認 `$out\smoke_gpu` 裡的 .log 有「master dark …: 整合 N 張」。疊好的圖和其他輸出都在 `$out`，看完可以整個刪掉。
 
 **契約測試**（`tests/contract`）：整合版用到的每個 Pick、Photons、Processing 函式，各用固定的小輸入跑一次跟快照比
 （拉伸後的 8-bit 值差 ≤ 1，線性值相對誤差 ≤ 1e-5），組件行為一變就失敗。確定改變是要的之後更新快照：
