@@ -91,12 +91,12 @@ Mac 版沒有顯示卡加速（疊圖、後製、AI 降噪都用 CPU），功能
 
 ```
 python -m venv .venv
-.venv\Scripts\python -m pip install PySide6 pyqtgraph pytest pyinstaller matplotlib
+.venv\Scripts\python -m pip install PySide6 pyqtgraph pytest pyinstaller matplotlib onnxruntime-directml lz4 zstandard
 .venv\Scripts\python -m pip install -e ..\astro-light-selector -e "..\ApuPhotonsUtility[gpu]" -e "..\APU Processing"
 .venv\Scripts\python -m pip install -e . --no-deps
 .venv\Scripts\python -m apu_astro          # 執行
 .venv\Scripts\python -m pytest -q          # 測試
-.venv\Scripts\python packaging\build_exe.py  # 打包 → dist\APUAstro-<版本>-win64.zip
+.venv\Scripts\python packaging\build_exe.py  # 打包試用 → dist\APUAstro-<版本>-win64.zip（發布用的在 GitHub 上打包，見下面）
 ```
 
 需要 APU Pick、APU Photons、APU Processing 三個 repo 放在同一層，用 editable 安裝，各自切到
@@ -109,6 +109,28 @@ matplotlib 只是打包時要有（astropy 的打包規則會載入它的繪圖�
 推到 master 和每個 PR 都會在 GitHub 上跑測試（Windows、macOS）。打包與測試用的套件版本鎖在
 `packaging/constraints.txt`（`pip install -c packaging/constraints.txt ...`）；三個組件在雲端從 GitHub 的
 `v<版本>` 標籤安裝，標籤也是從這個檔讀的，換版本只改這裡。
+
+**打包與發布**：Windows 版、Mac 版都在 GitHub 上打包（`windows.yml`、`macos.yml`）：從標籤安裝三個組件、跑測試、打包，再把打包好的
+程式實際跑一次。到 Actions 頁面選 Windows build 或 macOS build，按 Run workflow（或用 `gh workflow run windows.yml`）：
+
+- `release` 填標籤（例如 `v0.6.1`）：打包那個標籤，zip 加到那個 Release。標籤和 Release 要先建好，Release 先存成草稿
+- `release` 留空：打包選的那個分支，zip 在那次執行頁面最下面的 Artifacts，拿來試用
+
+GitHub 的 Windows 主機沒有 NVIDIA 顯示卡，打包後的測試只跑得到 CPU。**草稿公開之前，要在有 NVIDIA 顯示卡的電腦上補跑一次**：
+下載 Windows 的 zip、解壓縮，在 `APUAstro.exe` 那個資料夾開 PowerShell 執行下面幾行。`D:\light` 換成自己的資料夾，
+裡面只放 light，10 張左右就夠（不要混進 dark、flat：每個檔案都會量星點，量不到就算失敗）。
+
+```powershell
+$out = New-Item -ItemType Directory "$env:TEMP\apu-smoke-$(Get-Random)"
+$env:CUPY_CACHE_DIR = "$out\kernels"    # 全新的資料夾：顯示卡的程式才會重新編譯，不沿用以前編好的
+$env:CUDA_PATH = ''                     # 這行和下一行把電腦上裝的 CUDA 藏起來，只用程式自己帶的
+$env:PATH = ($env:PATH -split ';' | Where-Object { $_ -notlike '*CUDA*' }) -join ';'
+Start-Process -Wait .\APUAstro.exe "--smoke-test `"D:\light`" `"$out\smoke.txt`" --expect-gpu"
+Get-Content "$out\smoke.txt" -Encoding UTF8
+```
+
+結果要以 `ok` 開頭，而且有 `gpu:frames=張數`。出現 `gpu=none(…)` 就是沒有用到顯示卡，括號裡是原因。
+疊好的圖和其他輸出都在 `$out`，看完可以整個刪掉。
 
 **契約測試**（`tests/contract`）：整合版用到的每個 Pick、Photons、Processing 函式，各用固定的小輸入跑一次跟快照比
 （拉伸後的 8-bit 值差 ≤ 1，線性值相對誤差 ≤ 1e-5），組件行為一變就失敗。確定改變是要的之後更新快照：
