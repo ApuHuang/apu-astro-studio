@@ -45,6 +45,22 @@ def canvas_after(op: tuple, canvas: tuple[int, int]) -> tuple[int, int]:
     return canvas
 
 
+def frame_apply(done: list[tuple[tuple, tuple]], a: np.ndarray) -> np.ndarray:
+    """原圖大小的 (H, W) 陣列（例如疊圖覆蓋範圍）照前面的裁切／旋轉／翻轉變成目前這一步的樣子。
+    done：[(基本動作, 動作之前的整張大小)…]（chain._geometry_ops、Ctx.frame_ops）。"""
+    for op, _canvas in done:
+        if op[0] == "crop":
+            _k, y0, x0, y1, x1 = op
+            a = a[y0:y1, x0:x1]
+        elif op[0] == "flip_h":
+            a = a[:, ::-1]
+        elif op[0] == "flip_v":
+            a = a[::-1]
+        else:
+            a = np.rot90(a)
+    return a
+
+
 def box_forward(op: tuple, box: tuple, canvas: tuple[int, int]) -> tuple:
     y0, x0, y1, x1 = box
     H, W = canvas
@@ -235,6 +251,8 @@ class Geometry(Tool):
                 else:
                     edges = self.detect_edges(img0)
                     ctx.view["edges_full"] = tuple(int(round(v * ctx.scale)) for v in edges)
+                if ctx.ref is None:         # 快速層、完整解析度量的：換算座標用（chain._geometry_ops）
+                    ctx.put(("edges_full",), ctx.view["edges_full"])
             for name, img in state.layers.items():
                 out.layers[name] = self.transform(ops.planes(img), params, ctx.scale, edges)
             return out

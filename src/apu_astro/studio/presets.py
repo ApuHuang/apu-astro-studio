@@ -27,7 +27,7 @@ STAGES = [T("線性處理", "Linear processing"), T("去星與拉伸", "Star rem
 
 # 每種工具在「標準」裡露出的關鍵滑桿（其他參數展開到細步驟才看得到）
 KEY_PARAMS: dict[str, list[str]] = {
-    "gradient": ["smooth"],
+    "gradient": ["degree", "smooth"],      # 多項式的階數、彈性曲面的平滑度：只顯示用得到的那個（工具的 show）
     "color_cal": ["strength"],
     "deconv": ["iterations"],
     "ai_denoise": ["amount"],
@@ -64,35 +64,51 @@ def template(preset: str, color: bool, narrowband: str | None, custom: dict | No
     """預設集的步驟（新的 id）。自訂預設集找不到時回到標準。"""
     if preset.startswith(CUSTOM):
         data = (custom or {}).get(preset[len(CUSTOM):])
-        if data:
-            return steps_from_dicts(data.get("steps", []))
+        if usable(data):
+            return steps_from_dicts(data["steps"])
     if preset == APU:
         return ch.apu_steps(color, narrowband)
     return ch.standard_steps(color, narrowband)
 
 
-def steps_to_dicts(steps: list[ch.Step]) -> list[dict]:
-    """存成預設集用：不含 id（套用時給新的）。"""
-    out = []
-    for s in steps:
-        d = s.to_dict()
-        d.pop("id", None)
-        out.append(d)
+# 只屬於那一張圖的參數（畫面座標），還有檢視切換：換一張圖套用就不對了（0.6.0 以前裁過再存，套到別張會照那個框裁）
+PICTURE_ONLY = {"box", "exclude", "view"}
+
+
+def _portable(d: dict) -> dict:
+    """預設集裡的一步：不含 id（套用時給新的）、裁切框、排除取樣的筆刷、手畫的遮罩。"""
+    out = {k: v for k, v in d.items() if k != "id"}
+    out["params"] = {k: v for k, v in (d.get("params") or {}).items() if k not in PICTURE_ONLY}
+    out["mask"] = {k: v for k, v in (d.get("mask") or {}).items() if k != "strokes"}
     return out
+
+
+def steps_to_dicts(steps: list[ch.Step]) -> list[dict]:
+    """存成預設集用。"""
+    return [_portable(s.to_dict()) for s in steps]
 
 
 def steps_from_dicts(items: list[dict]) -> list[ch.Step]:
+    """預設集的步驟；這一版沒有的步驟、內容壞掉的那一步跳過。以前存的可能帶著裁切框和筆刷，這裡也拿掉。"""
     out = []
     for d in items:
-        if d.get("kind") not in _kinds():
+        try:
+            if d.get("kind") in _kinds():
+                out.append(ch.Step.from_dict({**_portable(d), "id": uuid.uuid4().hex[:8]}))
+        except (AttributeError, TypeError, ValueError):
             continue
-        out.append(ch.Step.from_dict({**d, "id": uuid.uuid4().hex[:8]}))
     return out
+
+
+def usable(data: object) -> bool:
+    """這組自訂預設集套得上去（設定檔可能被改過，或是別的版本存的）。"""
+    steps = data.get("steps") if isinstance(data, dict) else None
+    return isinstance(steps, list) and bool(steps_from_dicts(steps))
 
 
 def same_steps(a: list[ch.Step], b: list[ch.Step]) -> bool:
     """兩串步驟的內容一樣（不管 id）。"""
-    return steps_to_dicts(a) == steps_to_dicts(b)
+    return [{**s.to_dict(), "id": ""} for s in a] == [{**s.to_dict(), "id": ""} for s in b]
 
 
 def _kinds() -> set[str]:

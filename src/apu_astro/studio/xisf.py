@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import re
 import struct
 import xml.etree.ElementTree as ET
 import zlib
@@ -18,7 +19,10 @@ from pathlib import Path
 import numpy as np
 from astropy.io import fits
 
+from ..i18n import T
+
 SIGNATURE = b"XISF0100"
+CONTROL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")      # XML 不允許的字元
 NS = "{http://www.pixinsight.com/xisf}"
 DTYPES = {"UInt8": np.uint8, "UInt16": np.uint16, "UInt32": np.uint32, "UInt64": np.uint64,
           "Float32": np.float32, "Float64": np.float64}
@@ -26,6 +30,10 @@ DTYPES = {"UInt8": np.uint8, "UInt16": np.uint16, "UInt32": np.uint32, "UInt64":
 
 class XISFError(ValueError):
     pass
+
+
+def _error(zh: str, en: str) -> XISFError:
+    return XISFError(str(T(zh, en)))
 
 
 @dataclass
@@ -71,16 +79,19 @@ def _decompress(raw: bytes, spec: str, item_size: int) -> bytes:
         try:
             import lz4.block
         except ImportError as exc:
-            raise XISFError("這個 XISF 用 LZ4 壓縮，需要 lz4 套件（pip install lz4）") from exc
+            raise _error("這個 XISF 用 LZ4 壓縮，需要 lz4 套件（pip install lz4）",
+                         "This XISF is LZ4-compressed and needs the lz4 package (pip install lz4)") from exc
         out = lz4.block.decompress(raw, uncompressed_size=expected)
     elif codec == "zstd":
         try:
             import zstandard
         except ImportError as exc:
-            raise XISFError("這個 XISF 用 Zstandard 壓縮，需要 zstandard 套件（pip install zstandard）") from exc
+            raise _error("這個 XISF 用 Zstandard 壓縮，需要 zstandard 套件（pip install zstandard）",
+                         "This XISF is Zstandard-compressed and needs the zstandard package "
+                         "(pip install zstandard)") from exc
         out = zstandard.ZstdDecompressor().decompress(raw, max_output_size=expected or 0)
     else:
-        raise XISFError(f"不支援的 XISF 壓縮方式：{codec}")
+        raise _error(f"不支援的 XISF 壓縮方式：{codec}", f"Unsupported XISF compression: {codec}")
     if shuffled:
         size = int(parts[2]) if len(parts) > 2 else item_size
         n = len(out) // size
@@ -93,13 +104,20 @@ def read_header(path: Path) -> tuple[ET.Element, int]:
     with Path(path).open("rb") as fh:
         head = fh.read(16)
         if len(head) < 16 or head[:8] != SIGNATURE:
-            raise XISFError(f"{Path(path).name} 不是 XISF 檔")
+            name = Path(path).name
+            if name.startswith("._"):
+                raise _error(f"{name} 是 Mac 複製檔案時留下的附屬檔，不是影像；請開 {name[2:]}",
+                             f"{name} is a companion file left by a Mac copy, not an image; open {name[2:]} instead")
+            raise _error(f"{name} 不是 XISF 檔", f"{name} is not an XISF file")
         length = struct.unpack("<I", head[8:12])[0]
         xml = fh.read(length)
+    # PixInsight 把中文路徑、檔名寫進標頭時每個字只留低位元組，有些剛好是控制字元（「一」→ 0x00、「頂」→ 0x02），
+    # 照 XML 規則整份讀不了：先去掉。不能從第一個 0x00 切斷，後面還有影像的位置與大小
+    text = CONTROL.sub("", xml.rstrip(b"\0").decode("utf-8", "replace"))
     try:
-        root = ET.fromstring(xml.split(b"\x00", 1)[0])
+        root = ET.fromstring(text)
     except ET.ParseError as exc:
-        raise XISFError(f"XISF 標頭讀不懂：{exc}") from exc
+        raise _error(f"XISF 標頭讀不懂：{exc}", f"Couldn't read the XISF header: {exc}") from exc
     return root, 16 + length
 
 
@@ -110,27 +128,29 @@ def read(path: Path | str) -> XISFImage:
     if image is None:
         image = root.find("Image")
     if image is None:
-        raise XISFError(f"{path.name} 裡沒有影像")
+        raise _error(f"{path.name} 裡沒有影像", f"{path.name} contains no image")
     geometry = [int(v) for v in image.get("geometry", "").split(":")]
     if len(geometry) < 2:
-        raise XISFError("XISF 影像沒有尺寸")
+        raise _error("XISF 影像沒有尺寸", "The XISF image has no dimensions")
     w, h = geometry[0], geometry[1]
     channels = geometry[2] if len(geometry) > 2 else 1
     fmt = image.get("sampleFormat", "UInt16")
     if fmt not in DTYPES:
-        raise XISFError(f"不支援的 XISF 樣本格式：{fmt}")
+        raise _error(f"不支援的 XISF 樣本格式：{fmt}", f"Unsupported XISF sample format: {fmt}")
     dtype = np.dtype(DTYPES[fmt])
     if image.get("byteOrder", "little") == "big":
         dtype = dtype.newbyteorder(">")
     loc = image.get("location", "").split(":")
     if not loc or loc[0] != "attachment" or len(loc) < 3:
-        raise XISFError("只支援資料附在檔案裡的 XISF（attachment）")
+        raise _error("只支援資料附在檔案裡的 XISF（attachment）",
+                     "Only XISF files with attached data blocks are supported")
     pos, size = int(loc[1]), int(loc[2])
     with path.open("rb") as fh:
         fh.seek(pos)
         raw = fh.read(size)
     if len(raw) < size:
-        raise XISFError(f"{path.name} 不完整（資料比標頭寫的短）")
+        raise _error(f"{path.name} 不完整（資料比標頭寫的短）",
+                     f"{path.name} is incomplete (less data than its header says)")
     if image.get("compression"):
         sub = image.get("subblocks")
         if sub:
@@ -144,7 +164,7 @@ def read(path: Path | str) -> XISFImage:
             raw = _decompress(raw, image.get("compression"), dtype.itemsize)
     expected = w * h * channels * dtype.itemsize
     if len(raw) < expected:
-        raise XISFError(f"{path.name} 的影像資料不完整")
+        raise _error(f"{path.name} 的影像資料不完整", f"The image data in {path.name} is incomplete")
     arr = np.frombuffer(raw[:expected], dtype)
     if image.get("pixelStorage", "Planar") == "Normal":
         arr = arr.reshape(h, w, channels).transpose(2, 0, 1)

@@ -12,7 +12,7 @@ from conftest import pump
 
 from apu_astro.studio import chain as ch
 from apu_astro.studio import export, masks, ops, xisf
-from apu_astro.studio.tools import Ctx, get
+from apu_astro.studio.tools import NO_STARS_LAYER, Ctx, get
 
 
 def _star_field(h=240, w=320, color=True, seed=0) -> np.ndarray:
@@ -30,8 +30,8 @@ def _star_field(h=240, w=320, color=True, seed=0) -> np.ndarray:
     return img[None].astype(np.float32)
 
 
-def _write_xisf(path: Path, data: np.ndarray, compress: bool = False) -> None:
-    """測試用的最小 XISF（Planar、Float32、可選 zlib＋shuffle）。"""
+def _write_xisf(path: Path, data: np.ndarray, compress: bool = False, note: str = "") -> None:
+    """測試用的最小 XISF（Planar、Float32、可選 zlib＋shuffle；note 寫進標頭裡影像前面的屬性）。"""
     c, h, w = data.shape
     raw = np.ascontiguousarray(data, "<f4").tobytes()
     comp_attr = ""
@@ -44,6 +44,7 @@ def _write_xisf(path: Path, data: np.ndarray, compress: bool = False) -> None:
         payload = raw
     def header(pos: int) -> bytes:
         xml = (f'<?xml version="1.0" encoding="UTF-8"?><xisf version="1.0" xmlns="http://www.pixinsight.com/xisf">'
+               f'<Metadata><Property id="XISF:Note" type="String">{note}</Property></Metadata>'
                f'<Image geometry="{w}:{h}:{c}" sampleFormat="Float32" bounds="0:1" '
                f'colorSpace="{"RGB" if c == 3 else "Gray"}" location="attachment:{pos}:{len(payload)}"{comp_attr}>'
                f'<FITSKeyword name="FILTER" value="\'Ha\'" comment="filter"/>'
@@ -66,6 +67,23 @@ def test_xisf_roundtrip(tmp_path, compress):
     np.testing.assert_allclose(img.data, data, atol=1e-7)
     h = img.header()
     assert h["FILTER"] == "Ha" and abs(h["FOCALLEN"] - 430.5) < 1e-6
+
+
+def test_xisf_header_with_control_characters(tmp_path):
+    """PixInsight 把中文資料夾寫進標頭時每個字只留低位元組：「一」→ 0x00、「頂」→ 0x02，照樣要開得起來。"""
+    data = _star_field(40, 60)
+    note = "".join(chr(ord(c) & 0xFF) if ord(c) > 0xFF else c for c in "D:/屋頂派/獵戶一.xisf")
+    assert "\x00" in note and "\x02" in note
+    p = tmp_path / "x.xisf"
+    _write_xisf(p, data, note=note)
+    img = xisf.read(p)
+    np.testing.assert_allclose(img.data, data, atol=1e-7)
+    assert img.header()["FILTER"] == "Ha"
+    # Mac 複製到外接硬碟時留下的附屬檔：說清楚該開哪一個
+    p = tmp_path / "._x.xisf"
+    p.write_bytes(b"\x00\x05\x16\x07" + bytes(200))
+    with pytest.raises(xisf.XISFError, match=r"附屬檔.*請開 x\.xisf"):
+        xisf.read(p)
 
 
 def _chain(color=True) -> ch.Chain:
@@ -97,6 +115,26 @@ def test_star_split_recombines():
     before = c.evaluate(0, "full").state.layers["main"]
     recon = mid.layers["starless"] + mid.layers["stars"]
     assert float(np.median(np.abs(recon - before))) < 2e-3
+
+
+@pytest.mark.parametrize("make", [ch.standard_steps, ch.apu_steps, ch.default_steps])
+def test_star_removal_off_is_not_stretched_twice(make):
+    """關掉去星：指定作用在星點層的步驟沒有作用（0.6.0 以前會做在整張上，整張拉伸兩次、嚴重過曝）。"""
+    def run(also_stars_off: bool):
+        c = _chain()
+        c.steps = make(True)
+        next(s for s in c.steps if s.kind == "star_split").enabled = False
+        stars = [i for i, s in enumerate(c.steps) if s.layer == "stars"]
+        for i in stars:
+            c.steps[i].enabled = not also_stars_off
+        out = c.evaluate(len(c.steps) - 1, "full").state.layers["main"]
+        return out, [[str(w) for w in c.cached(i, "full").state.warnings] for i in stars]
+
+    got, said = run(False)
+    want, quiet = run(True)
+    np.testing.assert_array_equal(got, want)
+    assert float(np.median(got)) < 0.4
+    assert said and all(w == [str(NO_STARS_LAYER)] for w in said) and not any(quiet)
 
 
 def test_cache_recomputes_only_after_changed_step(monkeypatch):
@@ -190,7 +228,6 @@ def test_studio_page_opens_and_edits(app, window, tmp_path):
     page = window.page("process")
     page.open_paths([p])
     pump(app, 30, lambda: page.chain.source is not None and not page.loading)
-    page._confirm = lambda text: True
     page._preset_action("choose:apu")            # 完整清單（阿噗流程）：一步一步選
     last = len(page.chain.steps) - 1
     pump(app, 60, lambda: page.chain.cached(last, "quick") is not None and page._job is None)
@@ -1073,3 +1110,45 @@ def test_ai_denoise_grain_uses_full_resolution_gains_on_preview(monkeypatch):
     ctx.stats_read = ({key: [0.5, 0.6, 0.9]},)
     get("ai_denoise").apply(img, params, ctx, True)
     assert seen == [[0.5, 0.6, 0.9]]
+
+
+def test_star_mask_is_found_on_each_layer():
+    """一步做兩層（整張）、範圍選「星點」：各層各找各的星。以前星點層沿用無星圖找到的（沒有星），等於這一步沒做。"""
+    from apu_astro.studio.tools import State, get
+    stars = np.clip(_star_field(color=False) * 2, 0, 1)
+    flat = np.full_like(stars, 0.2) + np.random.default_rng(1).normal(0, 0.001, stars.shape).astype(np.float32)
+    state = State({"starless": flat, "stars": stars}, {"starless": "nonlinear", "stars": "nonlinear"})
+    tool = get("curves")
+    params = tool.defaults()
+    params["curves"] = {**params["curves"], "master": [[0, 0], [0.3, 0.6], [1, 1]]}
+    mask = {**masks.default_mask(), "mode": "stars", "feather": 0}
+    both = tool.run(state, params, "main", mask, Ctx(1.0))
+    alone = tool.run(state, params, "stars", mask, Ctx(1.0))
+    np.testing.assert_array_equal(both.layers["stars"], alone.layers["stars"])
+    assert np.abs(both.layers["stars"] - stars).max() > 0.05               # 星點真的調亮了
+
+
+@pytest.mark.parametrize("params", [{"box": [37, 21, 290, 230]}, {"flip_h": True}, {"turns": 1},
+                                    {"box": [37, 21, 290, 230], "flip_v": True, "turns": 3}])
+def test_gradient_coverage_follows_the_crop(params):
+    """疊圖覆蓋不足的地方不取樣：裁切、翻轉、旋轉過，覆蓋範圍要跟著變。以前直接拉成裁切後的大小，
+    避開的是別的地方、該避開的反而拿去算。"""
+    from apu_astro.studio.tools import geometry as tg
+    img, good = _star_field(), np.ones((240, 320), bool)
+    good[:60, :110] = False
+    img[:, ~good] += 0.02                                                  # 覆蓋不足的那塊亮度不對
+    done, canvas = [], (240, 320)
+    for op in tg.plan(params, canvas, None):
+        done.append((op, canvas))
+        canvas = tg.canvas_after(op, canvas)
+
+    def run(image, coverage, steps):
+        c = ch.Chain()
+        c.set_source(ch.Source([Path("synthetic.fits")], image=np.ascontiguousarray(image), coverage_mask=coverage))
+        c.steps = steps
+        return c.evaluate(len(steps) - 1, "full").state.layers["main"]
+
+    got = run(img, good, [ch.new_step("geometry", **params), ch.new_step("gradient", cell=24)])
+    moved = np.stack([tg.frame_apply(done, p) for p in img])
+    want = run(moved, np.ascontiguousarray(tg.frame_apply(done, good)), [ch.new_step("gradient", cell=24)])
+    np.testing.assert_allclose(got, want, atol=1e-7)

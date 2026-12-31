@@ -99,6 +99,8 @@ class _Canvas(QWidget):
                 self.editor.set_points(pts)
             return
         x, _ = self.to_value(e.position())
+        if any(abs(x - p[0]) < 0.01 for p in pts):      # 這個位置已經有點：再加一個會疊在一起，曲線出現小折角
+            return
         y = float(curve_values(pts, np.array([x]))[0])
         pts.append([x, y])
         self.editor.set_points(sorted(pts))

@@ -54,6 +54,7 @@ def test_inspector_resizable_and_tooltips(app, window, tmp_path):
     last = sp.count() - 1                           # 右側面板左邊那條分隔線
     sp.moveSplitter(sp.width() - 500, last)
     sp.splitterMoved.emit(sp.width() - 500, last)
+    pump(app, 5.0, lambda: load_settings().get("panel_widths"))     # 停手 0.4 秒才存（拖曳中不要一直寫檔）
     widths = load_settings().get("panel_widths") or {}
     assert int(widths.get("process", 0)) >= 400 and "process.left" in widths
     for key in ("pick", "stack"):

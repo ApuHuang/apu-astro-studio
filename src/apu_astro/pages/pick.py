@@ -31,6 +31,7 @@ from astro_light_selector.preview import Preview, closeup, make_preview, thumbna
 from astro_light_selector.report import (match_frames, read_csv, read_overrides, report_subfolders,
                                          score_summary_lines, write_csv)
 from astro_light_selector.scoring import DEFAULT_WEIGHTS, METRICS, ScoreConfig
+from astro_light_selector.selector import Decision
 from PIL import Image
 from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QImage, QKeyEvent, QPixmap
@@ -39,7 +40,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QFileDialog, QHBoxLayout, QHea
                                QWidget)
 
 from .. import errorlog
-from ..i18n import tr
+from ..i18n import T, tr
+from ..settings import choice, number
 from ..theme import D, fonts
 from ..ui.var import Var
 from ..ui.widgets import (Hero, Inspector, MetricRow, ParameterSlider, ParameterToggle, Segmented, ask_yes_no, button,
@@ -64,6 +66,7 @@ COLUMNS = [
     ("reason", "gui.col.reason", 360, Qt.AlignmentFlag.AlignLeft),
 ]
 WATCH_INTERVAL_MS = 10_000
+REPORT_DELAY_MS = 1000                         # 按 K／X／A 之後停手多久才寫報表（600 張一次 0.1 秒）
 PANES = ("preview", "info", "hist", "field")   # 清單右邊的四頁
 FIELD_AVERAGE_FRAMES = 5                        # 像場「平均」用分數最高的幾張保留片（同 Pick）
 
@@ -147,46 +150,40 @@ class PickPage(Page):
         self._preview_key: str | None = None
         self._preview_center = (0.5, 0.5)
         self._watch_sizes: dict[str, int] = {}
+        self._keys: dict[str, str] = {}               # 檔案 → 片的代號（_key）
+        self._chart_stale = False
+        self._shares: dict[str, float] = {}           # 判定時用的權重（合計 1）
         self.bridge = Bridge(self._handle, self)
 
         self.view = Var("plot")
         # 門檻方式與數值、分組開關：記住上次用的（跟 Pick 0.9 獨立版共用設定檔的 threshold、group_keys）
-        th = st.get("threshold") if isinstance(st.get("threshold"), dict) else {}
-
-        def number(key: str, default: float, low: float, high: float) -> float:
-            try:
-                v = float(th.get(key, default))
-            except (TypeError, ValueError):
-                return default
-            return v if low <= v <= high else default
-
-        self.method = Var(th.get("method") if th.get("method") in ("auto", "min_score", "keep_best") else "auto")
-        self.pass_line = Var(number("pass", 80.0, 50, 100))
-        self.min_score = Var(number("min_score", 85.0, 0, 100))
-        self.keep_best = Var(number("keep_best", 70.0, 10, 100))
+        th = st.get("threshold")
+        self.method = Var(choice(th, "method", ("auto", "min_score", "keep_best"), "auto"))
+        self.pass_line = Var(number(th, "pass", 80.0, 50, 100))
+        self.min_score = Var(number(th, "min_score", 85.0, 0, 100))
+        self.keep_best = Var(number(th, "keep_best", 70.0, 10, 100))
         keys = st.get("group_keys")
         keys = keys if isinstance(keys, list) else ["filter", "exposure", "gain"]
         self.grouping = {k: Var(k in keys) for k in ("filter", "exposure", "gain", "night", "folder")}
         self.recursive = Var(False)
-        self.exposure_tol = Var(float(st.get("exposure_tolerance", EXPOSURE_TOLERANCE)))
+        self.exposure_tol = Var(number(st, "exposure_tolerance", EXPOSURE_TOLERANCE, 0, 1e6))
         self.workers = Var(default_workers())
         self.watch = Var(False)
         self.only_reject = Var(False)
         # 清單右邊看哪一頁、直方圖與像場的選項、整理檔案依哪些參數：跟 Pick 獨立版共用設定
-        choice = lambda key, options, default: st.get(key) if st.get(key) in options else default  # noqa: E731
-        self.pane = Var(choice("preview_pane", PANES, "preview"))
-        self.hist_stretch = Var(choice("hist_stretch", ("stretched", "linear"), "stretched"))
-        self.hist_channels = Var(choice("hist_channels", ("rgb", "lum"), "rgb"))
-        self.field_mode = Var(choice("field_mode", ("single", "average"), "single"))
-        self.field_view = Var(choice("field_view", ("grid", "quad"), "grid"))
+        self.pane = Var(choice(st, "preview_pane", PANES, "preview"))
+        self.hist_stretch = Var(choice(st, "hist_stretch", ("stretched", "linear"), "stretched"))
+        self.hist_channels = Var(choice(st, "hist_channels", ("rgb", "lum"), "rgb"))
+        self.field_mode = Var(choice(st, "field_mode", ("single", "average"), "single"))
+        self.field_view = Var(choice(st, "field_view", ("grid", "quad"), "grid"))
         organize_keys = st.get("organize_keys") if isinstance(st.get("organize_keys"), list) else DEFAULT_ORGANIZE_KEYS
         self.organize_by = {k: Var(k in organize_keys) for k in ORGANIZE_KEYS}
         self._field_cache: dict[str, object] = {}     # 像場量測結果（FieldResult）或失敗訊息（str）
         self._field_running: set[str] = set()
-        saved = st.get("weights") or {}
-        self.weights = {m: Var(float(saved.get(m, DEFAULT_WEIGHTS[m] * 100))) for m in METRICS}
+        self.weights = {m: Var(number(st.get("weights"), m, DEFAULT_WEIGHTS[m] * 100, 0, 1e6)) for m in METRICS}
 
         self._apply_timer = delayed(self, 300, self._apply)  # 跟 APU Astro 一樣，停止操作約 0.3 秒後才更新結果
+        self._report_timer = delayed(self, REPORT_DELAY_MS, self._save_report)
         self._preview_timer = delayed(self, 120, self._load_preview)
         self._watch_timer = QTimer(self)
         self._watch_timer.setInterval(WATCH_INTERVAL_MS)
@@ -197,7 +194,7 @@ class PickPage(Page):
         self.recursive.subscribe(lambda _v: self._recursive_changed())
         self.only_reject.subscribe(lambda _v: self._fill_table())
         self.watch.subscribe(lambda _v: self._toggle_watch())
-        self.view.subscribe(lambda v: self.views.show_key(v) if hasattr(self, "views") else None)
+        self.view.subscribe(lambda v: self._show_view(v) if hasattr(self, "views") else None)
         self.pane.subscribe(lambda v: (pick_settings.save_settings(preview_pane=v), self._show_pane()))
         for var in (self.hist_stretch, self.hist_channels):
             var.subscribe(lambda _v: (pick_settings.save_settings(hist_stretch=self.hist_stretch.get(),
@@ -213,6 +210,16 @@ class PickPage(Page):
         self._setting_folder = False
 
     # ------------------------------------------------------------------ 介面
+
+    def rebuild(self) -> None:
+        """換語言時介面整個重建：結果、選到的片填回新的清單與趨勢圖（0.6.0 以前會變成空白，要重開資料夾）。"""
+        picked = set(self._selected_keys()) if self._ui is not None else set()
+        super().rebuild()
+        if self.selection is not None:
+            self._chart_stale = True
+            self._refresh_chart()
+            self._fill_details()
+            self._fill_table(picked)
 
     def build_ui(self) -> QWidget:
         self.views_seg = Segmented([("plot", ptr("gui.tab.plot")), ("list", ptr("gui.tab.list")),
@@ -473,6 +480,7 @@ class PickPage(Page):
     def close_page(self) -> None:
         self.cancel.set()
         self._watch_timer.stop()
+        self._flush_report()
 
     def ask_open(self) -> None:
         if self.is_busy():
@@ -483,7 +491,9 @@ class PickPage(Page):
             self.open_folder(Path(path))
 
     def handle_drop(self, paths: list[Path]) -> None:
-        if paths and not self.is_busy():
+        if self.is_busy():
+            self.busy_hint()
+        elif paths:
             self.open_folder(paths[0])
 
     # ------------------------------------------------------------------ 狀態
@@ -580,6 +590,7 @@ class PickPage(Page):
         if recursive is None:
             report = folder / REPORT_NAME
             recursive = folder.is_dir() and (report_subfolders(report, folder) or should_recurse(folder))
+        self._flush_report()   # 上一個資料夾剛改的覆寫
         self._setting_folder = True
         try:
             self.recursive.set(bool(recursive))
@@ -587,6 +598,7 @@ class PickPage(Page):
             self._setting_folder = False
         self.watch.set(False)  # 換資料夾就停止監看
         self.folder = folder
+        self._keys.clear()
         # 自訂的淘汰片資料夾每個資料夾分開記住（照 Pick 0.9；存在 Pick 的設定，跟單獨的 APU Pick 共用）
         saved = ((pick_settings.load_settings().get("reject_dirs") or {}).get(str(folder.resolve()))
                  if folder.is_dir() else None)
@@ -850,10 +862,23 @@ class PickPage(Page):
         elif kind == "error":
             errorlog.write(f"挑片量測：\n{event[1]}")
             self.set_status(lambda: ptr("gui.status.failed"))
-            error(self, ptr("gui.err.measure", error=event[1][-1500:]))
+            error(self, ptr("gui.err.measure", error=event[1].strip().splitlines()[-1]), details=event[1])
         self.refresh()
 
+    def _key(self, file: str) -> str:
+        """這張片的代號（Pick 的 frame_key，要拆路徑，600 張每次 40 ms → 記起來）。"""
+        got = self._keys.get(file)
+        if got is None:
+            got = self._keys[file] = frame_key(file, self.folder)
+        return got
+
+    def _flush_report(self) -> None:
+        """剛按的 K／X／A 還沒寫進報表的話現在寫（換資料夾、關視窗、搬檔案之前）。"""
+        if self._report_timer.isActive():
+            self._save_report()
+
     def _save_report(self) -> None:
+        self._report_timer.stop()
         if self.folder is not None and self.selection is not None:
             try:
                 write_csv(self.selection.decisions, self.folder / REPORT_NAME, root=self.folder)
@@ -880,7 +905,8 @@ class PickPage(Page):
     def _group_keys(self) -> tuple[str, ...]:
         return tuple(k for k in ("filter", "exposure", "gain", "night", "folder") if self.grouping[k].get())
 
-    def _apply(self) -> None:
+    def _apply(self, overrides_only: bool = False) -> None:
+        """重新判定、更新畫面。overrides_only：只有手動覆寫變了（K／X／A），清單只改有變的那幾列。"""
         if not self.frames:
             return
         weights = self._weights_now()
@@ -889,12 +915,14 @@ class PickPage(Page):
             return
         cfg = self._config()
         total = sum(weights.values())
-        cfg.weights = {m: w / total for m, w in weights.items()}
+        cfg.weights = self._shares = {m: w / total for m, w in weights.items()}
         tolerance = max(0.0, float(self.exposure_tol.get()))
-        pick_settings.save_settings(
-            weights=weights, exposure_tolerance=tolerance, group_keys=list(self._group_keys()),
-            threshold={"method": self.method.get(), "pass": float(self.pass_line.get()),
-                       "min_score": float(self.min_score.get()), "keep_best": float(self.keep_best.get())})
+        if not overrides_only:
+            pick_settings.save_settings(
+                weights=weights, exposure_tolerance=tolerance, group_keys=list(self._group_keys()),
+                threshold={"method": self.method.get(), "pass": float(self.pass_line.get()),
+                           "min_score": float(self.min_score.get()), "keep_best": float(self.keep_best.get())})
+        before = self.selection
         self.selection = sel = decide(self.frames, self._group_keys(), "score", cfg, exposure_tolerance=tolerance,
                                       overrides=self.overrides, root=self.folder)
         n, kept = len(sel.decisions), sel.n_keep
@@ -904,7 +932,21 @@ class PickPage(Page):
         else:
             extra = ptr("gui.summary.groups", g=len(th)) if th else ""
         self.set_summary(lambda: ptr("gui.summary", n=n, keep=kept, reject=n - kept, extra=extra))
-        parts = [f"{tr_metric(m)} {cfg.weights[m] * 100:.0f}%" for m in METRICS]
+        self._fill_details()
+        self._chart_stale = True
+        self._refresh_chart()
+        if not (overrides_only and self._update_rows(before)):
+            self._fill_table()
+        self.refresh()
+
+    def _show_view(self, key: str) -> None:
+        self.views.show_key(key)
+        self._refresh_chart()
+
+    def _fill_details(self) -> None:
+        """「門檻細節」那一頁。"""
+        sel = self.selection
+        parts = [f"{tr_metric(m)} {self._shares[m] * 100:.0f}%" for m in METRICS]
         lines: list[str] = [ptr("summary.weights", parts=ptr("summary.part_sep").join(parts)), ""]
         for lab, size in sel.group_sizes.items():
             lines.append(ptr("summary.group_header", label=lab or ptr("group.all"), n=size))
@@ -912,9 +954,12 @@ class PickPage(Page):
             lines += score_summary_lines(result) if result else [ptr("summary.no_measurable")]
             lines.append("")
         self.details_text.setPlainText("\n".join(lines))
-        self.chart.set_data(sel.decisions, th)
-        self._fill_table()
-        self.refresh()
+
+    def _refresh_chart(self) -> None:
+        """趨勢圖看得到時才重畫（600 張 0.12 秒；在清單上連按 K／X 時不用畫）。"""
+        if self._chart_stale and self.selection is not None and self.view.get() == "plot":
+            self._chart_stale = False
+            self.chart.set_data(self.selection.decisions, self.selection.thresholds)
 
     def _fill_metrics(self) -> None:
         sel = self.selection
@@ -938,14 +983,17 @@ class PickPage(Page):
                 per[d.group] = per.get(d.group, 0.0) + float(d.metrics.exposure)
         total = sum(per.values())
         self.metrics["exposure"].set(_hours(total) if total else "—")
-        self.exposure_detail.setText("\n".join(f"{g or ptr('group.all')}：{_hours(s)}" for g, s in per.items())
+        colon = str(T("：", ": "))
+        self.exposure_detail.setText("\n".join(f"{g or ptr('group.all')}{colon}{_hours(s)}" for g, s in per.items())
                                      if len(per) > 1 else "")
         self.exposure_detail.setVisible(len(per) > 1)
 
-    def _fill_table(self) -> None:
+    def _fill_table(self, selected: set[str] | None = None) -> None:
+        """整個重填；選到的片（selected；沒給就是現在選到的）填完還是選著。"""
         if not hasattr(self, "table"):
             return
-        selected = {it.data(Qt.ItemDataRole.UserRole) for it in self.table.selectedItems()}
+        if selected is None:
+            selected = {it.data(Qt.ItemDataRole.UserRole) for it in self.table.selectedItems()}
         self.table.setSortingEnabled(False)
         self.table.setRowCount(0)
         self.table.setColumnHidden(1, not self.recursive.get())
@@ -956,37 +1004,70 @@ class PickPage(Page):
         if self.only_reject.get():
             rows = [d for d in rows if not d.keep]
         self.table.setRowCount(len(rows))
-        keep_text, reject_text = ptr("term.keep"), ptr("term.reject")
-        reject_color = QColor(D.reject)
         for r, d in enumerate(rows):
-            m = d.metrics
-            key = frame_key(m.file, self.folder)
-            sub = key.rpartition("/")[0]
-            result = keep_text if d.keep else reject_text
-            if d.override:
-                result = f"✎ {result}"
-            values = [
-                (Path(m.file).name, Path(m.file).name.casefold()), (sub, sub), (result, (d.keep, result)),
-                (_fmt(d.score, ".1f"), d.score), (_fmt(m.fwhm, ".2f"), m.fwhm), (_fmt(m.eccentricity, ".2f"),
-                                                                                   m.eccentricity),
-                (str(m.n_stars), m.n_stars), (_fmt(m.background, ".0f"), m.background), (_fmt(m.snr, ".1f"), m.snr),
-                (_fmt(m.altitude, ".0f"), m.altitude), (_fmt(m.moon_alt, ".0f"), m.moon_alt), (d.group, d.group),
-                ("; ".join(str(x) for x in d.reasons), ""),
-            ]
-            for c, (text, sort_key) in enumerate(values):
-                if isinstance(sort_key, float) and sort_key != sort_key:
-                    sort_key = None
-                it = _Item(text, sort_key)
-                it.setData(Qt.ItemDataRole.UserRole, key)
-                it.setTextAlignment(COLUMNS[c][3] | Qt.AlignmentFlag.AlignVCenter)
-                if not d.keep:
-                    it.setForeground(reject_color)
-                self.table.setItem(r, c, it)
+            self._set_row(r, d)
         self.table.setSortingEnabled(True)
         if selected:
             for r in range(self.table.rowCount()):
                 if self.table.item(r, 0).data(Qt.ItemDataRole.UserRole) in selected:
                     self.table.selectRow(r) if len(selected) == 1 else self.table.item(r, 0).setSelected(True)
+
+    def _set_row(self, r: int, d: Decision) -> None:
+        m = d.metrics
+        key = self._key(m.file)
+        sub = key.rpartition("/")[0]
+        result = ptr("term.keep") if d.keep else ptr("term.reject")
+        if d.override:
+            result = f"✎ {result}"
+        values = [
+            (Path(m.file).name, Path(m.file).name.casefold()), (sub, sub), (result, (d.keep, result)),
+            (_fmt(d.score, ".1f"), d.score), (_fmt(m.fwhm, ".2f"), m.fwhm), (_fmt(m.eccentricity, ".2f"),
+                                                                               m.eccentricity),
+            (str(m.n_stars), m.n_stars), (_fmt(m.background, ".0f"), m.background), (_fmt(m.snr, ".1f"), m.snr),
+            (_fmt(m.altitude, ".0f"), m.altitude), (_fmt(m.moon_alt, ".0f"), m.moon_alt), (d.group, d.group),
+            ("; ".join(str(x) for x in d.reasons), ""),
+        ]
+        color = None if d.keep else QColor(D.reject)
+        for c, (text, sort_key) in enumerate(values):
+            if isinstance(sort_key, float) and sort_key != sort_key:
+                sort_key = None
+            it = _Item(text, sort_key)
+            it.setData(Qt.ItemDataRole.UserRole, key)
+            it.setTextAlignment(COLUMNS[c][3] | Qt.AlignmentFlag.AlignVCenter)
+            if color is not None:
+                it.setForeground(color)
+            self.table.setItem(r, c, it)
+
+    def _update_rows(self, before: Selection | None) -> bool:
+        """同一批片、只是判定變了：只換有變的那幾列（整個重填 600 張要 0.12 秒，連按會頓）。做不到時回傳 False。"""
+        now = self.selection
+        if before is None or [id(d.metrics) for d in before.decisions] != [id(d.metrics) for d in now.decisions]:
+            return False
+        changed = {self._key(b.metrics.file): b for a, b in zip(before.decisions, now.decisions) if a != b}
+        rows = {self.table.item(r, 0).data(Qt.ItemDataRole.UserRole): r for r in range(self.table.rowCount())}
+        only = self.only_reject.get()
+        if any(k not in rows and not (only and d.keep) for k, d in changed.items()):
+            return False                             # 有要加進清單的列
+        picked = set(self._selected_keys())
+        self.table.setSortingEnabled(False)          # 改到一半不要重排
+        for k, d in changed.items():
+            if k in rows:
+                self._set_row(rows[k], d)
+        for r in sorted((rows[k] for k, d in changed.items() if only and d.keep and k in rows), reverse=True):
+            self.table.removeRow(r)
+        self.table.setSortingEnabled(True)
+        if len(picked) > 1:                          # 換掉的格子不會記得自己被選到：一次改很多張時選取留著
+            for r in range(self.table.rowCount()):
+                if self.table.item(r, 0).data(Qt.ItemDataRole.UserRole) in picked:
+                    self.table.item(r, 0).setSelected(True)
+        return True
+
+    def _select_key(self, key: str | None) -> bool:
+        for r in range(self.table.rowCount()):
+            if self.table.item(r, 0).data(Qt.ItemDataRole.UserRole) == key:
+                self.table.selectRow(r)
+                return True
+        return False
 
     def _selected_keys(self) -> list[str]:
         rows = sorted({i.row() for i in self.table.selectedIndexes()})
@@ -1004,36 +1085,44 @@ class PickPage(Page):
         menu.exec(self.table.viewport().mapToGlobal(pos))
 
     def _set_override(self, choice: str | None) -> None:
-        """把清單上選取的片強制保留／強制淘汰（choice=None 改回自動），並馬上存進報表。"""
+        """把清單上選取的片強制保留／強制淘汰（choice=None 改回自動）；停手一下就存進報表。"""
         keys = self._selected_keys()
         if not keys or self.selection is None:
             return
+        # 處理完要移到的下一張：先記住是誰。只看淘汰片時強制保留的那一列會消失、依結果排序時位置會變，
+        # 更新後才數「下一列」會跳過一張（0.6.0 以前）
+        row = max(i.row() for i in self.table.selectedIndexes())
+        beside = [self.table.item(r, 0).data(Qt.ItemDataRole.UserRole) for r in (row + 1, row - 1)
+                  if 0 <= r < self.table.rowCount()]
         for key in keys:
             if choice is None:
                 self.overrides.pop(key, None)
             else:
                 self.overrides[key] = choice
-        current = self.table.currentRow()
-        self._apply()
-        self._save_report()
-        # 鍵盤挑片：處理完移到下一張
-        if len(keys) == 1 and 0 <= current < self.table.rowCount() - 1:
-            self.table.selectRow(current + 1)
+        last = row == self.table.rowCount() - 1
+        self._apply(overrides_only=True)
+        self._report_timer.start()
+        if len(keys) > 1:
+            self._refresh_detail()
+        elif last:                                   # 已經是最後一張：留在原地，消失了才選前一張
+            if not self._select_key(keys[0]) and beside:
+                self._select_key(beside[0])
+            self._refresh_detail()
+        else:
+            self._select_key(beside[0])
 
     def _chart_clicked(self, index: int) -> None:
         """趨勢圖點一下：跳到清單上的那一張（0.6 規劃第 6 項）。"""
         if self.chart is None or not (0 <= index < len(self.chart.ordered)):
             return
-        key = frame_key(self.chart.ordered[index].metrics.file, self.folder)
+        key = self._key(self.chart.ordered[index].metrics.file)
         if self.only_reject.get() and self.chart.ordered[index].keep:
             self.only_reject.set(False)
         self.view.set("list")
-        for r in range(self.table.rowCount()):
-            if self.table.item(r, 0).data(Qt.ItemDataRole.UserRole) == key:
-                self.table.selectRow(r)
-                self.table.scrollToItem(self.table.item(r, 0), QAbstractItemView.ScrollHint.PositionAtCenter)
-                self.table.setFocus()
-                break
+        if self._select_key(key):
+            self.table.scrollToItem(self.table.item(self.table.currentRow(), 0),
+                                    QAbstractItemView.ScrollHint.PositionAtCenter)
+            self.table.setFocus()
 
     # ------------------------------------------------------------------ 預覽
 
@@ -1077,8 +1166,8 @@ class PickPage(Page):
         run_thread(work, "pick-preview")
 
     def _sky_text(self, key: str) -> str:
-        m = next((d.metrics for d in self.selection.decisions if frame_key(d.metrics.file, self.folder) == key),
-                 None) if self.selection else None
+        d = self._decision(key)
+        m = d.metrics if d is not None else None
         if m is None or m.altitude is None:
             return ""
         illum = (m.moon_illum or 0) * 100
@@ -1120,7 +1209,7 @@ class PickPage(Page):
     def _decision(self, key: str | None):
         if self.selection is None or not key:
             return None
-        return next((d for d in self.selection.decisions if frame_key(d.metrics.file, self.folder) == key), None)
+        return next((d for d in self.selection.decisions if self._key(d.metrics.file) == key), None)
 
     def _refresh_detail(self) -> None:
         """更新看得到的那一頁（資訊、直方圖或像場）；預覽頁不用。"""
@@ -1158,7 +1247,7 @@ class PickPage(Page):
             return None
         kept = sorted((d for d in self.selection.decisions if d.keep and d.score is not None),
                       key=lambda d: -d.score)[:FIELD_AVERAGE_FRAMES]
-        keys = [frame_key(d.metrics.file, self.folder) for d in kept]
+        keys = [self._key(d.metrics.file) for d in kept]
         return ("avg:" + "|".join(keys), keys) if keys else None
 
     def _show_field(self, key: str | None) -> None:
@@ -1387,7 +1476,7 @@ class PickPage(Page):
         for d in self.selection.decisions:
             if not d.keep:
                 continue
-            path = self._current_path(frame_key(d.metrics.file, self.folder)) if self.folder else Path(d.metrics.file)
+            path = self._current_path(self._key(d.metrics.file)) if self.folder else Path(d.metrics.file)
             if path is not None:
                 out.append(path)
         return out

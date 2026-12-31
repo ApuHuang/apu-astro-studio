@@ -6,9 +6,13 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import sys
+import threading
+import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 APP_NAME = "APU Astro"
@@ -29,26 +33,102 @@ def settings_path() -> Path:
     return Path(override) if override else config_dir() / "settings.json"
 
 
-def load_settings() -> dict:
+def _number(v: object) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+# 各個設定該有的樣子。對不上的當作沒設定：設定檔被改壞、別的版本留下不一樣的格式時，程式照樣要開得起來
+_VALID: dict[str, Callable[[object], bool]] = {
+    **{k: lambda v: isinstance(v, bool) for k in ("maximized", "check_updates", "studio_full_preview", "studio_gpu")},
+    **{k: lambda v: isinstance(v, str) for k in ("language", "step", "studio_dir")},
+    **{k: lambda v: isinstance(v, dict) for k in ("panel", "panel_widths", "update", "studio_export", "studio_presets")},
+    "geometry": lambda v: isinstance(v, list) and len(v) == 2 and all(_number(x) and 100 <= x <= 20000 for x in v),
+    "studio_memory_gb": lambda v: _number(v) and v > 0,
+}
+
+broken: list[Path] = []              # 這次發現壞掉、改名留著的設定檔（開窗後告訴使用者，app.py）
+_lock = threading.RLock()
+
+
+def write_atomic(path: Path, text: str) -> None:
+    """先寫暫存檔、確定寫進磁碟再換名：寫到一半當機、斷電、磁碟滿了，原本的檔案還在。
+    （沒有 fsync 的話，藍屏後常常留下長度對、內容全是 0 的檔案。）"""
+    tmp = path.with_name(path.name + ".tmp")
     try:
-        return json.loads(settings_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+        with tmp.open("w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _keep_broken(path: Path) -> bool:
+    """讀不懂的設定檔改名留著（裡面可能有自訂的預設集），不直接蓋掉。"""
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    dst = path.with_name(f"{path.stem}.broken-{stamp}{path.suffix}")
+    try:
+        os.replace(path, dst)
+    except OSError:
+        return False
+    broken.append(dst)
+    return True
+
+
+def number(data: object, key: str, default: float, low: float, high: float) -> float:
+    """設定裡的一個數字；不是數字、超出範圍就用預設。挑片、疊圖的設定檔跟獨立版共用，內容不一定是這裡寫的。"""
+    try:
+        v = float(data.get(key, default))
+    except (AttributeError, TypeError, ValueError):
+        return default
+    return v if low <= v <= high else default
+
+
+def choice(data: object, key: str, options: Sequence, default):
+    """設定裡的一個選項；不在清單裡就用預設。"""
+    v = data.get(key, default) if isinstance(data, dict) else default
+    return v if v in options else default
+
+
+def _read() -> dict | None:
+    """設定檔的內容。沒有檔案、內容壞掉（改名留著）是 {}；有檔案但現在讀不到（被防毒、同步軟體鎖住）是 None。"""
+    path = settings_path()
+    for wait in (0.0, 0.05, 0.2):
+        time.sleep(wait)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))     # 記事本存的會多一個 BOM
+        except FileNotFoundError:
+            return {}
+        except OSError:
+            continue
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            return data
+        return {} if _keep_broken(path) else None
+    return None
+
+
+def load_settings() -> dict:
+    with _lock:
+        data = _read() or {}
+    return {k: v for k, v in data.items() if k not in _VALID or _VALID[k](v)}
 
 
 def save_settings(**values: object) -> None:
     """合併寫入；存不進去就算了，只是下次要重選。"""
-    data = load_settings()
-    data.update(values)
-    path = settings_path()
-    tmp = path.with_name(path.name + ".tmp")
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        # 先寫暫存檔再換名：寫到一半當機、斷電，原本的設定還在（不會只剩半份、下次全部歸零）
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
-    except OSError:
+    with _lock:
+        data = _read()
+        if data is None:
+            return                     # 讀不到現在的內容：不寫，免得把其他設定洗掉
+        data.update(values)
+        path = settings_path()
         try:
-            tmp.unlink()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_atomic(path, json.dumps(data, ensure_ascii=False, indent=2))
         except OSError:
             pass

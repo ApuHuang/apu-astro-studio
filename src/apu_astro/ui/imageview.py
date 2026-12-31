@@ -127,10 +127,15 @@ class ImageView(QWidget):
         self.tool = tool
         if radius is not None:
             self.brush_radius = float(radius)
-        cursor = {"brush": Qt.CursorShape.BlankCursor, "pick": Qt.CursorShape.CrossCursor}.get(
-            tool or "", Qt.CursorShape.ArrowCursor)
-        self.setCursor(cursor)
+        self._show_cursor()
         self.update()
+
+    def _show_cursor(self) -> None:
+        """游標照目前的工具：筆刷（自己畫圓圈）、滴管與裁切（十字）、都沒有就一般箭頭。
+        （0.6.0 以前裁切模式一關就改回箭頭，選了滴管、筆刷看起來像沒選到）"""
+        self.setCursor(Qt.CursorShape.BlankCursor if self.tool == "brush" else
+                       Qt.CursorShape.CrossCursor if self.tool == "pick" or self.crop_mode else
+                       Qt.CursorShape.ArrowCursor)
 
     def set_overlay(self, mask: np.ndarray | None, color: str = "#ff5050", pixel_scale: float = 1.0,
                     alpha: float = 0.45) -> None:
@@ -220,7 +225,9 @@ class ImageView(QWidget):
             return 0.0, 0.0
         return self.full.shape[2] * self.pixel_scale, self.full.shape[1] * self.pixel_scale
 
-    def set_image(self, image: np.ndarray | None, keep_view: bool = True, pixel_scale: float = 1.0) -> None:
+    def set_image(self, image: np.ndarray | None, keep_view: bool = True, pixel_scale: float = 1.0,
+                  preview: tuple[np.ndarray, float] | None = None) -> None:
+        """preview：縮小顯示用的縮圖（area_downsample 的結果），已經在背景做好的話直接給，這裡不用再縮。"""
         old = self.full_size()
         if image is None:
             self.full = self.preview = None
@@ -230,7 +237,7 @@ class ImageView(QWidget):
         planes = image[None] if image.ndim == 2 else image
         self.full = np.ascontiguousarray(planes, np.float32)
         self.pixel_scale = float(pixel_scale)
-        self.preview, self.preview_factor = area_downsample(self.full, PREVIEW_LONG_SIDE)
+        self.preview, self.preview_factor = preview or area_downsample(self.full, PREVIEW_LONG_SIDE)
         self._revision += 1
         new = self.full_size()
         same = all(abs(o - n) <= max(1.0, SAME_FRAME * n) for o, n in zip(old, new))
@@ -249,14 +256,14 @@ class ImageView(QWidget):
         self.update()
 
     def set_compare(self, image: np.ndarray | None, labels: tuple[str, str] = ("", ""),
-                    pixel_scale: float = 1.0) -> None:
+                    pixel_scale: float = 1.0, preview: tuple[np.ndarray, float] | None = None) -> None:
         """對照模式：左邊顯示這張（不套微調），右邊是目前的圖；None 關掉。"""
         if image is None:
             self.compare = self.compare_preview = None
         else:
             planes = image[None] if image.ndim == 2 else image
             self.compare = np.ascontiguousarray(planes, np.float32)
-            self.compare_preview, self.compare_factor = area_downsample(self.compare, PREVIEW_LONG_SIDE)
+            self.compare_preview, self.compare_factor = preview or area_downsample(self.compare, PREVIEW_LONG_SIDE)
             self.compare_scale = float(pixel_scale)
         self.compare_labels = labels
         self._cache_cmp = None
@@ -266,7 +273,7 @@ class ImageView(QWidget):
         self.crop_mode = on
         if not on:
             self.crop_box = None
-        self.setCursor(Qt.CursorShape.CrossCursor if on else Qt.CursorShape.ArrowCursor)
+        self._show_cursor()
         self.update()
 
     def set_crop_box(self, box: tuple[float, float, float, float] | None) -> None:
@@ -514,13 +521,16 @@ class ImageView(QWidget):
         p.save()
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setFont(fonts().ui(8.5))
-        tw = p.fontMetrics().horizontalAdvance(self.note_text) + 20
-        r = QRectF(10, self.height() - 30, tw, 20)
+        # 一行放不下就換行（不然窄的視窗右邊會被切掉）
+        room = QRectF(0, 0, max(80, min(720, self.width() - 40)), self.height())
+        flags = Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap
+        text = p.boundingRect(room, flags, self.note_text)
+        r = QRectF(10, self.height() - 14 - text.height(), text.width() + 20, text.height() + 6)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(0, 0, 0, 160))
         p.drawRoundedRect(r, 10, 10)
         p.setPen(QColor("#9fd4ff"))
-        p.drawText(r, Qt.AlignmentFlag.AlignCenter, self.note_text)
+        p.drawText(r.adjusted(10, 3, -10, -3), flags, self.note_text)
         p.restore()
 
     def _paint_inset_frame(self, p: QPainter) -> None:
@@ -660,9 +670,7 @@ class ImageView(QWidget):
             return
         if self._drag is not None:
             self._drag = None
-            self.set_tool(self.tool)
-            if self.crop_mode:
-                self.setCursor(Qt.CursorShape.CrossCursor)
+            self._show_cursor()
         if self._crop_start is not None:
             self._crop_start = None
             if self.crop_box is not None:

@@ -12,23 +12,8 @@ from dataclasses import dataclass, field
 import numpy as np
 from apu_processing import api as papi
 
-from ... import i18n
+from ...i18n import T
 from .. import masks, ops
-
-
-class T(str):
-    """雙語文字：str(T) 依目前語言。"""
-
-    def __new__(cls, zh: str, en: str):
-        obj = super().__new__(cls, zh)
-        obj.zh, obj.en = zh, en
-        return obj
-
-    def __str__(self) -> str:
-        return self.zh if i18n.get_language() == "zh" else self.en
-
-    def text(self) -> str:
-        return str(self)
 
 
 @dataclass
@@ -77,6 +62,8 @@ class Ctx:
     stats: dict = field(default_factory=dict)
     stats_read: tuple = ()
     interactive: bool = False                     # 互動層（拖曳中）：可以沿用上次量的統計，放手後快速層重算
+    warnings: list = field(default_factory=list)  # apply 要告訴使用者的（這一步沒有作用之類），run 收進 State.warnings
+    keep_mask: bool = False                       # 遮罩留在 view["mask"] 給介面看（快速層、互動層）
 
     def peek(self, key, default=None):
         for d in (*self.stats_read, self.stats):
@@ -126,6 +113,9 @@ class RegionOutside(Exception):
     """預覽區整塊被裁切掉了。"""
 
 
+NO_STARS_LAYER = T("前面沒有打開的「去星」，沒有星點層：這一步沒有作用",
+                   "Star Removal is off before this step, so there is no stars layer and this step does nothing")
+NOT_PAINTED = T("手畫的範圍還沒塗，這一步沒有作用", "Nothing has been painted for the mask yet, so this step does nothing")
 LAYER_CHOICES = [("auto", T("自動", "Auto")), ("main", T("整張", "Whole image")),
                  ("starless", T("無星圖", "Starless")), ("stars", T("星點層", "Stars"))]
 
@@ -178,7 +168,9 @@ class Tool:
 
     def target_layers(self, state: State, layer: str) -> list[str]:
         if not state.separated:
-            return ["main"]
+            # 指定作用在星點層、但沒有星點層（去星關著，或已經合成回去）：不做。0.6.0 以前會做在整張上——
+            # 標準流程關掉去星，整張先拉伸一次、再被「拉伸（星點）」拉一次，嚴重過曝
+            return [] if layer == "stars" else ["main"]
         if layer == "auto":
             # auto_layer "main"（整張影像的工具，例如雙峰分離、校色）放在去星後面：兩層都做（以前找不到 main 會當掉）
             return [self.auto_layer] if self.auto_layer not in ("both", "main") else ["starless", "stars"]
@@ -189,7 +181,12 @@ class Tool:
     def run(self, state: State, params: dict, layer: str, mask: dict | None, ctx: Ctx) -> State:
         out = state.copy()
         ctx.notes = state.notes
-        for name in self.target_layers(state, layer):
+        names = self.target_layers(state, layer)
+        if not names:
+            out.warnings.append(NO_STARS_LAYER)
+        elif self.maskable and masks.unpainted(mask):
+            out.warnings.append(NOT_PAINTED)
+        for name in names:
             ctx.layer = name
             img = state.layers[name]
             linear = state.phase.get(name, "linear") == "linear"
@@ -205,7 +202,9 @@ class Tool:
             if self.maskable:
                 stf = ctx.stat(("mask_stf", name), lambda p=p: ops.stf_params(ctx.whole(p))) \
                     if linear and masks.needs_stf(mask) else None
-                m = masks.build(mask, p, linear, ctx.scale, ctx.cache, origin=ctx.origin, stf=stf)
+                m = masks.build(mask, p, linear, ctx.scale, ctx.cache, origin=ctx.origin, stf=stf, layer=name)
+                if ctx.keep_mask and m is not None:
+                    ctx.view.setdefault("mask", m)
             res = ops.planes(masks.blend(p, res, m))
             out.phase[name] = self.out_phase(linear)
             if out.phase[name] != "linear":
@@ -213,6 +212,7 @@ class Tool:
                 res = np.clip(res, 0.0, 1.0)
             out.layers[name] = np.ascontiguousarray(res, np.float32)
             ctx.check()
+        out.warnings += [w for i, w in enumerate(ctx.warnings) if w not in ctx.warnings[:i]]
         return out
 
     def out_phase(self, linear: bool) -> str:

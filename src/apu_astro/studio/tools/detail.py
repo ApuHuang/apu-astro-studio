@@ -57,7 +57,7 @@ class Deconvolution(Tool):
         if iters <= 0:
             return img
         L = img.mean(axis=0) if img.shape[0] > 1 else img[0]
-        key = ("stars", L.shape)
+        key = ("stars", ctx.layer, L.shape)
         stars = ctx.cache.get(key)
         if stars is None:
             stars = papi.find_stars(L)
@@ -143,7 +143,7 @@ class Deconvolution(Tool):
         provider = ctx.meta.get("source_psf")
         grid = provider() if provider is not None else None
         if grid is None or grid.overall is None:
-            key = ("fwhm", L.shape)
+            key = ("fwhm", ctx.layer, L.shape)
             fwhm = ctx.cache.get(key) or papi.measure_core_fwhm(L, stars) * papi.PSF_CORE_LIMIT
             ctx.cache[key] = fwhm
             ctx.view["psf_fwhm_full"] = fwhm * ctx.scale
@@ -215,7 +215,7 @@ class Sharpen(Tool):
             _m, s = ops.robust_stats(w)
             boost += g * _garrote(w, k * s)
         if params.get("protect_stars", True):
-            key = ("starmask", L.shape)
+            key = ("starmask", ctx.layer, L.shape)
             sw = ctx.cache.get(key)
             if sw is None:
                 sw = papi.find_stars(L).weight.astype(np.float32)

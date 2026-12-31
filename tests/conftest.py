@@ -47,7 +47,9 @@ def pump(app: QApplication, seconds: float = 0.2, until=None) -> None:
 
 @pytest.fixture
 def window(app):
+    from apu_astro.settings import save_settings
     from apu_astro.window import MainWindow
+    save_settings(step="pick")                # 不要從上一個測試停的那一頁開始：那一頁會在測試寫好設定以前就先建好
     win = MainWindow()
     win.resize(1400, 900)
     win.show()

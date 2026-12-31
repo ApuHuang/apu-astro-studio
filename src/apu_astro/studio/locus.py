@@ -8,7 +8,8 @@
   濾鏡設定檔（along_ref：校正後「中位數星」在色軌上的位置）、經驗累積、airmass 修正
 增益在色指數空間裡只是平移：x＝B−G 平移 −2.5·log(gB/gG)、y＝G−R 平移 −2.5·log(gG/gR)。
 
-（還沒接進校色工具。detect_filter：從色軌方向猜濾鏡，開檔時給介面提示用。）
+用在兩個地方：校色的「色軌（實驗）」（tools/color.py 的 locus_gains：色偏軸用這裡量的，色溫軸照依星點顏色）；
+detect_filter 從色軌方向猜濾鏡，開檔時給介面提示用。
 """
 
 from __future__ import annotations
@@ -69,8 +70,7 @@ def photometry(planes: np.ndarray, aperture: float = APERTURE, annulus=ANNULUS, 
     SNR 只算背景噪聲（master 沒有增益資訊，量不到光子噪聲），亮星的 SNR 會高估。"""
     p = np.asarray(planes, np.float32)
     L = p.mean(axis=0)
-    ys, xs, _cov = psf.measure_stars(L, max_stars=max_stars)
-    rad = psf.measure_stars.last_radius
+    ys, xs, _cov, rad = psf.pick_stars(L, max_stars)
     fw = channel_fwhm(p, ys, xs, rad)
     f_max = float(np.nanmax(fw)) if np.isfinite(fw).any() else 3.0
     r = aperture * f_max

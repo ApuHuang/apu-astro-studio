@@ -1220,6 +1220,12 @@ def _traditional(p: dict) -> bool:
     return not p.get("ai", False)
 
 
+def _ai_fill(p: dict) -> bool:
+    """「用 AI 補星點的洞」：沒有附模型（assets/inpaint.onnx），開關按了也沒作用，不顯示。"""
+    from . import ai as tai
+    return _traditional(p) and tai.available_inpaint()
+
+
 class StarSplit(Tool):
     kind = "star_split"
     title = T("去星", "Star Removal")
@@ -1250,7 +1256,7 @@ class StarSplit(Tool):
                                                                     "nebula knots.")),
             slider("grow", T("範圍外擴", "Grow"), 0, 12, 0.5, "{:.1f} px", show=_traditional,
                    help=T("無星圖上留下星暈的話調大。", "Increase if halos remain on the starless image.")),
-            toggle("ai_fill", T("用 AI 補星點的洞", "Fill star holes with AI"), show=_traditional,
+            toggle("ai_fill", T("用 AI 補星點的洞", "Fill star holes with AI"), show=_ai_fill,
                    help=T("用周圍的樣子補（延續星雲的紋路、亮暗）；關掉的話用平滑的內插。沒有 AI 模型時自動用內插。",
                           "Continues the surrounding nebula structure into the holes; off uses smooth interpolation. "
                           "Falls back to interpolation when the AI model is missing.")),

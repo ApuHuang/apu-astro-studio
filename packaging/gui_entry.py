@@ -8,7 +8,7 @@ multiprocessing.freeze_support() 一定要最先呼叫：挑片的量測、疊�
 1. 視窗：三個步驟的頁面都建得起來、換語言重建不出錯（offscreen，不開視窗）
 2. 挑片：多行程量測合成星場
 3. 疊圖：CPU 疊一次；這台有 NVIDIA GPU 時再用 GPU 疊一次
-4. 後製：把疊好的 master 跑完整的後製管線並存成 PNG
+4. 後製：把疊好的 master 跑標準、阿噗流程，再跑一次全部步驟＋AI 去星，都存成 PNG
 """
 
 import multiprocessing
@@ -96,21 +96,33 @@ def smoke_test(folder: str, out: str, expect_gpu: bool) -> int:
             master = res.output
             lines.append(f"{mode}:frames={res.qc['frames_integrated']}")
 
-        # 後製工作室：預設流程（去光梯度 → 校色 → 反摺積 → AI 降噪 → 去星 → 降噪 → 分開拉伸 → 調色 → 銳化 → 合成星點）；
-        # 有預設關著的步驟也打開一起跑
+        # 後製工作室：標準流程（開新影像用的）、阿噗流程照原樣各跑一次；再把全部步驟打開、去星改用 AI 跑一次
+        from apu_astro.studio import backend as studio_gpu
         from apu_astro.studio import chain as ch
-        from apu_astro.studio import export, xisf
+        from apu_astro.studio import export, presets, xisf
         from apu_astro.studio.tools import ai
+        fell: list[str] = []
+        studio_gpu.on_fallback = fell.append     # 顯示卡不行時會改用 CPU 算完，不會出錯：這裡要自己看有沒有發生
+        assert ai.available() and ai.available_starless(), "AI 模型沒有打包進去"
         src = ch.open_source([master])
-        c = ch.Chain()
-        c.set_source(src)
-        c.steps = ch.default_steps(src.color, src.narrowband)
-        for s in c.steps:
+        runs = {name: presets.template(name, src.color, src.narrowband) for name in (presets.STANDARD, presets.APU)}
+        runs["all_ai"] = ch.default_steps(src.color, src.narrowband)
+        for s in runs["all_ai"]:
             s.enabled = True
-        r = c.evaluate(len(c.steps) - 1, "full")
-        assert not any("AI" in str(w) for w in r.state.warnings), r.state.warnings
-        export.save(ch.display_of(r.state), result.parent / "smoke.png", export.ExportOptions(long_side=512))
-        lines.append(f"studio{'+ai' if ai.available() else ''}")
+            if s.kind == "star_split":
+                s.params["ai"] = True
+        for name, steps in runs.items():
+            c = ch.Chain()
+            c.set_source(src)
+            c.steps = steps
+            r = c.evaluate(len(steps) - 1, "full")
+            assert not any("AI" in str(w) for w in r.state.warnings), r.state.warnings
+            export.save(ch.display_of(r.state), result.parent / f"smoke_{name}.png", export.ExportOptions(long_side=512))
+            lines.append(f"studio:{name}")
+        if has_gpu:
+            assert studio_gpu.gpu() is not None and not fell, f"後製沒有用到顯示卡，改用 CPU 算的：{fell}"
+        elif fell:
+            lines.append(f"cpu({','.join(sorted(set(fell)))})")
         assert xisf.SIGNATURE == b"XISF0100"
         import lz4.block  # noqa: F401  壓縮過的 XISF 要用
         import zstandard  # noqa: F401

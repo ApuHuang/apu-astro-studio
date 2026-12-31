@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from conftest import pump
+from PySide6.QtCore import Qt
 
 # APU Pick 的範例資料：放在 Studio 旁邊的 astro-light-selector（CI 也這樣 checkout）；worktree 裡多兩層，往上找
 SAMPLES = next((p / "astro-light-selector" / "samples" for p in Path(__file__).resolve().parents
@@ -209,7 +210,7 @@ def test_move_and_restore_rejects_in_subfolders(app, window, samples, tmp_path, 
     monkeypatch.setattr(pick_mod, "ask_yes_no", lambda *a, **k: True)
     said = []
     monkeypatch.setattr(pick_mod, "info", lambda _p, text: said.append(text))
-    monkeypatch.setattr(pick_mod, "error", lambda _p, text: said.append(text))
+    monkeypatch.setattr(pick_mod, "error", lambda _p, text, **_kw: said.append(text))
     for k, var in page.organize_by.items():
         var.set(k == "exposure")
     page._organize()                                             # 影像搬進子資料夾，切到包含子資料夾
@@ -259,3 +260,137 @@ def test_send_kept_frames_to_stack(app, window, samples):
     assert {p.name for p in stack.files} == {p.name for p in kept}
     pump(app, 20, lambda: not stack._planning)
     assert stack.plan is not None and len(stack.plan.lights) == len(kept)
+
+
+def _names(page) -> list[str]:
+    return [page.table.item(r, 0).text() for r in range(page.table.rowCount())]
+
+
+def _choose(page, name: str) -> None:
+    page.table.selectRow(_names(page).index(name))
+
+
+def _picked(page) -> list[str]:
+    return [Path(k).name for k in page._selected_keys()]
+
+
+def test_keyboard_picking_never_skips_a_frame(app, window, samples):
+    """K／X 之後移到「原本的下一張」：那一列消失、排序變了都一樣（以前只看淘汰片時按 K 會跳過一張）。"""
+    page = window.page("pick")
+    page.open_folder(samples)
+    pump(app, 0.3)
+    page.view.set("list")
+    page.only_reject.set(True)
+    order = _names(page)
+    assert len(order) >= 3
+    _choose(page, order[0])
+    for i, name in enumerate(order[:-1]):                       # 一路按 K：每一張都輪得到
+        assert _picked(page) == [name]
+        page._set_override("keep")
+        assert _names(page) == order[i + 1:]
+    assert _picked(page) == [order[-1]]
+    page._set_override("keep")                                  # 最後一張也留下：清單空了，不出錯
+    assert not _names(page) and len(page.overrides) == len(order)
+    page.only_reject.set(False)
+
+    page.table.sortByColumn(2, Qt.SortOrder.AscendingOrder)     # 依結果排序：按 X 之後那一列跑到最上面
+    order = _names(page)
+    _choose(page, order[4])
+    page._set_override("reject")
+    assert _names(page) != order and _picked(page) == [order[5]]
+    page._set_override(None)
+    page.table.sortByColumn(0, Qt.SortOrder.AscendingOrder)
+    _choose(page, _names(page)[-1])
+    page._set_override("reject")                                # 已經是最後一張：留在原地
+    assert _picked(page) == [_names(page)[-1]]
+
+
+def test_override_updates_only_the_rows_that_changed(app, window, samples):
+    page = window.page("pick")
+    page.open_folder(samples)
+    pump(app, 0.3)
+    page.view.set("list")
+    names = _names(page)
+    items = {n: page.table.item(r, 0) for r, n in enumerate(names)}
+    keep = next(d for d in page.selection.decisions if d.keep)
+    name = Path(keep.metrics.file).name
+    _choose(page, name)
+    page._set_override("reject")
+    assert _names(page) == names
+    assert {n for r, n in enumerate(names) if page.table.item(r, 0) is not items[n]} == {name}
+    row = names.index(name)
+    assert page.table.item(row, 2).text().startswith("✎") and page.metrics["manual"].value.text() == "1"
+    # 一次改很多張：選取留著，按 A 可以整批改回來
+    page.table.clearSelection()
+    for r in (0, 1, 2):
+        page.table.item(r, 0).setSelected(True)
+    chosen = _picked(page)
+    page._set_override("keep")
+    assert _picked(page) == chosen
+    page._set_override(None)
+    assert not set(page.overrides) & set(chosen)
+    # 趨勢圖在看清單時不重畫，切回去才畫
+    before = page.chart.ordered
+    page.view.set("plot")
+    assert page.chart.ordered is not before
+    assert sum(d.override is not None for d in page.chart.ordered) == len(page.overrides)
+
+
+def test_overrides_reach_the_report_before_leaving(app, window, samples, tmp_path):
+    """報表晚一點才寫；換資料夾、關視窗之前一定會寫。"""
+    page = window.page("pick")
+    page.open_folder(samples)
+    pump(app, 0.3)
+    page.view.set("list")
+    report = samples / "selection_report.csv"
+    _choose(page, "light_000.fits")
+    page._set_override("reject")
+    assert page._report_timer.isActive() and "manual" not in _row(report, "light_000.fits")
+    other = tmp_path / "other"
+    other.mkdir()
+    page.open_folder(other)                                     # 還沒寫就換資料夾
+    assert "reject" in _row(report, "light_000.fits") and not page._report_timer.isActive()
+    page.open_folder(samples)
+    assert page.overrides == {"light_000.fits": "reject"}
+    page.view.set("list")
+    _choose(page, "light_001.fits")
+    page._set_override("reject")
+    page.close_page()
+    assert "reject" in _row(report, "light_001.fits")
+
+
+def _row(report: Path, name: str) -> str:
+    return next(line for line in report.read_text(encoding="utf-8-sig").splitlines() if line.startswith(name))
+
+
+def test_switching_language_keeps_the_results(app, window, samples):
+    """換語言會重建介面：清單、選到的片、門檻細節、趨勢圖要填回去（以前變成空白）。"""
+    page = window.page("pick")
+    page.open_folder(samples)
+    pump(app, 0.3)
+    page.view.set("list")
+    names = _names(page)
+    _choose(page, names[3])
+    try:
+        window._language_clicked("en")
+        assert _names(page) == names and _picked(page) == [names[3]]
+        assert "Keep" in page.table.item(3, 2).text() or "Reject" in page.table.item(3, 2).text()
+        assert len(page.details_text.toPlainText()) > 50
+        page.view.set("plot")
+        assert len(page.chart.ordered) == len(names)
+    finally:
+        window._language_clicked("zh")
+
+
+def test_damaged_pick_settings_still_open(app, window, monkeypatch):
+    """設定檔裡的數值壞掉（被改成文字、型別不對）：照預設值開，不會整頁打不開。"""
+    from astro_light_selector import settings as pick_settings
+    from astro_light_selector.grouping import EXPOSURE_TOLERANCE
+
+    from apu_astro.pages.pick import PickPage
+    bad = {"exposure_tolerance": "很多", "weights": {"fwhm": None, "n_stars": "x"}, "threshold": [1], "group_keys": 3}
+    monkeypatch.setattr(pick_settings, "load_settings", lambda: dict(bad))
+    page = PickPage(window)
+    assert page.exposure_tol.get() == EXPOSURE_TOLERANCE
+    assert sum(v.get() for v in page.weights.values()) > 0
+    page.deleteLater()

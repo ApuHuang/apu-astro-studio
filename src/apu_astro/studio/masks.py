@@ -57,10 +57,11 @@ def star_weight(L: np.ndarray, grow: float = 0.0) -> np.ndarray:
 
 def build(spec: dict | None, img: np.ndarray, linear: bool, scale: float, cache: dict | None = None,
           ref: np.ndarray | None = None, origin: tuple[float, float] = (0.0, 0.0),
-          stf: list | None = None) -> np.ndarray | None:
+          stf: list | None = None, layer: str = "") -> np.ndarray | None:
     """回傳 (H, W) 的 0–1 遮罩；整張（mode=all 且沒反轉）時回傳 None（不用混合，省時間）。
     ref：預覽區時整張的縮圖（線性影像自動拉伸的參數從整張量）；origin：這塊在整張的位置。
-    stf：線性影像自動拉伸的參數（已經從快速層量好的話直接給，不用再量）。"""
+    stf：線性影像自動拉伸的參數（已經從快速層量好的話直接給，不用再量）。
+    layer：哪一層（一步做兩層時，星點範圍各層各找各的）。"""
     if not spec or (spec.get("mode", "all") == "all" and not spec.get("invert")):
         return None
     p = ops.planes(img)
@@ -80,7 +81,7 @@ def build(spec: dict | None, img: np.ndarray, linear: bool, scale: float, cache:
         else:
             m = ops.smoothstep(lo - soft, lo + soft, Y) * (1 - ops.smoothstep(hi - soft, hi + soft, Y))
     elif mode in ("stars", "nostars"):
-        key = ("stars", h, w)
+        key = ("stars", layer, h, w)
         if cache is not None and key in cache:
             sw = cache[key]
         else:
@@ -112,6 +113,11 @@ def build(spec: dict | None, img: np.ndarray, linear: bool, scale: float, cache:
 
 def _disp(p: np.ndarray, ref: np.ndarray | None, stf: list | None) -> np.ndarray:
     return ops.apply_stf(p, stf, linked=False) if stf is not None else ops.auto_display(p, ref)
+
+
+def unpainted(spec: dict | None) -> bool:
+    """選了手畫、還沒塗（沒塗又反轉就是整張，不算）。"""
+    return bool(spec) and spec.get("mode") == "brush" and not spec.get("strokes") and not spec.get("invert")
 
 
 def needs_stf(spec: dict | None) -> bool:

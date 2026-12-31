@@ -2,7 +2,6 @@
 
 一行的內容：時間、解析度層（inter／quick／full／region:…）、算到第幾步、影像大小、
 從改參數到這張出來的秒數（since_change）、背景算的總秒數（wall）、真的重算的每一步（kind, 秒）、轉成顯示用的毫秒數。
-用 tools/perf_report.py 整理成表。
 """
 
 from __future__ import annotations

@@ -56,7 +56,7 @@ def locus_gains(whole: np.ndarray, star_gains) -> dict:
 class ColorCalibration(Tool):
     kind = "color_cal"
     cost = "cheap"
-    title = T("校色", "Color Calibration")
+    title = T("校色", "Colour Calibration")
     help = T("背景中性化：讓天空三色一樣。白平衡：用很多顆星的平均顏色校正（近似星表校色的結果）。"
              "色軌（實驗）：綠↔洋紅的色偏改用恆星排成的直線量（不受星雲、星場平均顏色影響），藍↔黃照依星點顏色。"
              "窄帶合成通常不做。",
@@ -270,10 +270,27 @@ PALETTES = {
 }
 
 
+def _shift_hues(L, C, H, ops_list: list):
+    """依序套用幾組 (中心色相, 範圍, 色相偏移, 飽和倍率, 明暗)；後一組看到的是前一組改過的顏色。"""
+    for center, width, shift, csc, light in ops_list:
+        w = ops.angular_weight(H, center, width, width * 0.5) * ops.smoothstep(0.005, 0.03, C)
+        H = (H + shift * w) % 360
+        C = C * (1 + (csc - 1) * w)
+        L = L + light * w
+    return L, C, H
+
+
+def hue_after_palette(hue: float, chroma: float, palette: str) -> float:
+    """輸入的一個顏色套完窄帶色盤後的色相。「選擇性色彩」做在色盤之後，滴管取的顏色要先照色盤轉過，
+    不然 SHO 金藍點綠色的地方（已經轉成金色）會選到 142°，調了沒有任何反應。"""
+    _L, _C, H = _shift_hues(np.zeros(1), np.array([float(chroma)]), np.array([float(hue)]), PALETTES.get(palette, []))
+    return float(H[0])
+
+
 class ColorGrade(Tool):
     kind = "color_grade"
     cost = "cheap"
-    title = T("調色", "Color Grading")
+    title = T("調色", "Colour Grading")
     help = T("三個色輪分別調暗部、中間調、亮部的色調；自然飽和度只加強原本不飽和的地方；"
              "選擇性色彩可以用滴管在畫面上點一個顏色再調整它。",
              "Wheels tint shadows, midtones and highlights; vibrance boosts only muted colours; "
@@ -360,11 +377,7 @@ class ColorGrade(Tool):
         def body(sl: slice) -> None:
             if cached is not None:
                 Lk, C, H, Y_in = (a[sl] for a in cached)
-                for center, width, shift, csc, light in ops_list:
-                    w = ops.angular_weight(H, center, width, width * 0.5) * ops.smoothstep(0.005, 0.03, C)
-                    H = (H + shift * w) % 360
-                    C = C * (1 + (csc - 1) * w)
-                    Lk = Lk + light * w
+                Lk, C, H = _shift_hues(Lk, C, H, ops_list)
                 if abs(sat - 1) > 1e-3 or abs(vib) > 1e-3:
                     guard = 1 - protect * (1 - ops.smoothstep(0.08, 0.35, Y_in))
                     boost = (sat - 1) + vib * (1 - ops.smoothstep(0.0, 0.18, C))

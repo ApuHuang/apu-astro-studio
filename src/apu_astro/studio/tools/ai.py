@@ -4,10 +4,9 @@
 不需要乾淨的標準答案（tools/ai/make_n2n.py、train_n2n.py）。
 一個色版一個色版做；先換成「比天空亮幾倍噪聲」的單位，所以不同相機、不同張數共用同一個模型。
 
-模型的修正量只有細的部分（輸出先減掉自己模糊 3 px 的版本，做在模型裡）：降噪該去掉的是細顆粒，
-大範圍的亮度、顏色不該被改（第一版沒有這個限制，M81 的星系核心整片變暗變色）。大範圍的斑駁交給一般的降噪。
-驗證組 M81（4 張 sub）：天空誤差 1.43σ → 0.74σ，亮處 3.73 → 3.40（也比原圖好）。
-注意：降噪後量到的噪聲變小，「自動拉伸」會拉得更重，大範圍的斑駁跟著被拉出來；所以還沒放進建議流程。
+模型的修正量只有細的部分（輸出先減掉自己模糊過的版本，做在模型裡；模糊幾 px 寫在模型旁邊的 n2n.json，第十六版是 12 px）：
+大範圍的亮度、顏色不該被改（第一版沒有這個限制，M81 的星系核心整片變暗變色）。
+降噪後量到的噪聲變小，下游依噪聲決定的東西（自動拉伸、去星的門檻）都要把降了幾倍乘回去（State.notes 的 denoise_ratio）。
 guard＝推論時再做一次高通（舊模型用；現在的模型已經內建，再做反而變差）。
 """
 
@@ -30,12 +29,11 @@ from . import T, Ctx, Tool, record_denoise_ratio, register, slider, toggle
 MODEL = Path(__file__).resolve().parents[2] / "assets" / "n2n.onnx"
 MODEL_RGB = Path(__file__).resolve().parents[2] / "assets" / "n2n_rgb.onnx"   # 彩色：三個色版一起看（有的話）
 GUARD_SIGMA = 3.0
-_session = None
-_session_rgb = None
-_session_lock = threading.Lock()
 # DirectML 不支援同一個 session 同時被兩條執行緒 run（會當掉，segfault）。後製頁取消舊工作時不等它結束就開新的，
 # 舊的那條還在跑目前這一塊；所以所有推論都排隊經過這把鎖（每塊之間會 ctx.check，取消的最多再跑完一塊）。
 _run_lock = threading.Lock()
+_nets: dict[tuple[Path, bool], object] = {}      # (模型檔, 用 CPU) → 載入好的 onnxruntime session；拿著 _run_lock 才能動
+DML = "DmlExecutionProvider"
 
 
 def available() -> bool:
@@ -46,26 +44,60 @@ def available_rgb() -> bool:
     return MODEL_RGB.is_file()
 
 
-def _open(path: Path):
+class Net:
+    """一個模型的一次工作（一張影像的所有分塊）。cpu：顯示卡中途不行了，剩下的塊都用 CPU，不用每塊再試一次；
+    下一次工作（重新拿一個 Net）再從顯示卡試起。"""
+
+    def __init__(self, path: Path, cpu: bool = False):
+        self.path, self.cpu = path, cpu
+
+
+def _open(path: Path, cpu: bool = False):
     import onnxruntime as ort
     opts = ort.SessionOptions()
     opts.log_severity_level = 3
-    providers = [p for p in ("DmlExecutionProvider", "CPUExecutionProvider") if p in ort.get_available_providers()]
-    return ort.InferenceSession(str(path), opts, providers=providers)
+    names = ("CPUExecutionProvider",) if cpu else (DML, "CPUExecutionProvider")
+    providers = [p for p in names if p in ort.get_available_providers()]
+    sess = ort.InferenceSession(str(path), opts, providers=providers)
+    if DML in providers and DML not in sess.get_providers():        # 載入時 onnxruntime 自己改用 CPU（沒有說）
+        backend.fell_back("ai")
+    return sess
 
 
-def _run(sess, feeds: dict) -> np.ndarray:
-    """跑一次推論，回傳第一個輸出。一律經過 _run_lock（見上）。"""
+def _loaded(path: Path, cpu: bool):
+    sess = _nets.get((path, cpu))
+    if sess is None:
+        sess = _nets[path, cpu] = _open(path, cpu)
+    return sess
+
+
+def _run(net: Net, feeds: dict) -> np.ndarray:
+    """跑一次推論，回傳第一個輸出。一律經過 _run_lock（見上）。
+    顯示卡記憶體不夠或出錯：清掉重載再試一次，還是不行就改用 CPU（慢很多，但不會整個失敗）。"""
     with _run_lock:
-        return sess.run(None, feeds)[0]
+        for again in (True, False):
+            if net.cpu:
+                break
+            try:
+                sess = _loaded(net.path, False)
+                return sess.run(None, feeds)[0]
+            except Exception:  # noqa: BLE001  （DirectML 的錯誤只有一種 RuntimeException，分不出原因）
+                sess = _nets.pop((net.path, False), None)
+                if sess is not None and DML not in sess.get_providers():
+                    raise                   # 本來就在 CPU 上：不是顯示卡的問題
+            sess = None
+            backend.free()
+            if not again:
+                net.cpu = True
+                backend.fell_back("ai")
+        return _loaded(net.path, True).run(None, feeds)[0]
 
 
 def _release() -> None:
     """程式結束時先放掉 session（等進行中的推論跑完）：留到直譯器收尾的垃圾回收才釋放的話，
     DirectML 那時可能已經在拆，偶爾 access violation。"""
-    global _session, _session_rgb, _session_inpaint, _session_starless
-    with _run_lock, _session_lock:
-        _session = _session_rgb = _session_inpaint = _session_starless = None
+    with _run_lock:
+        _nets.clear()
     import gc
     gc.collect()
 
@@ -73,38 +105,25 @@ def _release() -> None:
 atexit.register(_release)
 
 
-def session():
-    global _session
-    with _session_lock:
-        if _session is None:
-            _session = _open(MODEL)
-    return _session
+def session() -> Net:
+    return Net(MODEL)
 
 
-def session_rgb():
-    global _session_rgb
-    with _session_lock:
-        if _session_rgb is None:
-            _session_rgb = _open(MODEL_RGB)
-    return _session_rgb
+def session_rgb() -> Net:
+    return Net(MODEL_RGB)
 
 
 # ---------------------------------------------------------------------- 去星的「仿製填滿」
 
 MODEL_INPAINT = Path(__file__).resolve().parents[2] / "assets" / "inpaint.onnx"
-_session_inpaint = None
 
 
 def available_inpaint() -> bool:
     return MODEL_INPAINT.is_file()
 
 
-def session_inpaint():
-    global _session_inpaint
-    with _session_lock:
-        if _session_inpaint is None:
-            _session_inpaint = _open(MODEL_INPAINT)
-    return _session_inpaint
+def session_inpaint() -> Net:
+    return Net(MODEL_INPAINT)
 
 
 def inpaint_planes(planes: np.ndarray, mask: np.ndarray, base: np.ndarray, ctx: Ctx | None = None,
@@ -152,7 +171,6 @@ def inpaint_planes(planes: np.ndarray, mask: np.ndarray, base: np.ndarray, ctx: 
 # ---------------------------------------------------------------------- AI 去星
 
 MODEL_STARLESS = Path(__file__).resolve().parents[2] / "assets" / "starless.onnx"
-_session_starless = None
 STARLESS_TILE = 512
 STARLESS_PAD = 160       # 分塊四周多算的範圍（模型看得到的範圍大：亮星的星暈、繞射芒）
 
@@ -161,12 +179,8 @@ def available_starless() -> bool:
     return MODEL_STARLESS.is_file()
 
 
-def session_starless():
-    global _session_starless
-    with _session_lock:
-        if _session_starless is None:
-            _session_starless = _open(MODEL_STARLESS)
-    return _session_starless
+def session_starless() -> Net:
+    return Net(MODEL_STARLESS)
 
 
 STARLESS_ZOOMS = (1, 2, 4)
@@ -544,14 +558,13 @@ BRIGHT_FADE = 30.0    # 比天空亮這麼多倍噪聲的地方，AI 的修正�
 
 def _median5(x: np.ndarray) -> np.ndarray:
     """5×5 中位數；有 N 卡用 GPU（整張 2000 萬像素 0.02 秒，CPU 要 6 秒）。"""
-    cp = backend.gpu() if x.size > 1_000_000 else None
-    if cp is not None:
-        try:
-            import cupyx.scipy.ndimage as cnd
-            return cp.asnumpy(cnd.median_filter(cp.asarray(x, dtype=cp.float32), size=5, mode="reflect"))
-        except Exception:  # noqa: BLE001  GPU 出問題就用 CPU
-            pass
-    return ndimage.median_filter(x, size=5, mode="reflect")
+    def run(cp):
+        if cp is None:
+            return ndimage.median_filter(x, size=5, mode="reflect")
+        import cupyx.scipy.ndimage as cnd
+        return cp.asnumpy(cnd.median_filter(cp.asarray(x, dtype=cp.float32), size=5, mode="reflect"))
+
+    return backend.prefer_gpu(run, x.size > 1_000_000)
 
 
 def fix_dark_pixels(x: np.ndarray) -> tuple[np.ndarray, int]:

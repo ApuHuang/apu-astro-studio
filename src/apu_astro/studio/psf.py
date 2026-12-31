@@ -152,10 +152,16 @@ def measure_stars(L: np.ndarray, max_stars: int = 3000,
                 keep.append(i)
         ys, xs = positions[0][keep], positions[1][keep]
         return ys.astype(float), xs.astype(float), np.array(out_c).reshape(-1, 2, 2)
+    return pick_stars(L, max_stars)[:3]
+
+
+def pick_stars(L: np.ndarray, max_stars: int = 3000) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """挑亮、沒飽和、孤立的星，回傳 (y, x, 共變異數 (n,2,2), 半徑)。"""
+    h, w = L.shape
     from apu_processing import api as papi
     stars = papi.find_stars(L, 8.0)
     if len(stars.y) == 0:
-        return np.zeros(0), np.zeros(0), np.zeros((0, 2, 2))
+        return np.zeros(0), np.zeros(0), np.zeros((0, 2, 2)), np.zeros(0)
     sat = saturation_mask(L)
     bg = ndimage.median_filter(L[::4, ::4], size=9)
     sample = (L[::4, ::4] - bg)
@@ -190,8 +196,8 @@ def measure_stars(L: np.ndarray, max_stars: int = 3000,
         out_r.append(stars.radius[i])
         if len(out_y) >= max_stars:
             break
-    measure_stars.last_radius = np.array(out_r, float)
-    return np.array(out_y, float), np.array(out_x, float), np.array(out_c).reshape(-1, 2, 2)
+    return (np.array(out_y, float), np.array(out_x, float), np.array(out_c).reshape(-1, 2, 2),
+            np.array(out_r, float))
 
 
 def _cell(covs: np.ndarray) -> PSFCell | None:
@@ -399,8 +405,7 @@ def align_channels(planes: np.ndarray, ref: int = 1, min_shift: float = 0.08) ->
     if planes.ndim != 3 or planes.shape[0] < 3:
         return planes, {}
     C, h, w = planes.shape
-    ys, xs, _c = measure_stars(planes.mean(axis=0), 1500)
-    radius = measure_stars.last_radius
+    ys, xs, _c, radius = pick_stars(planes.mean(axis=0), 1500)
     coefs = channel_offsets(planes, ref, (ys, xs))
     out = planes
     info: dict = {"stars": (ys, xs, radius)}
@@ -426,24 +431,21 @@ def _warp(plane: np.ndarray, dy: np.ndarray, dx: np.ndarray) -> np.ndarray:
     """在 (y+dy, x+dx) 取樣（三次內插）。有 N 卡用 GPU。"""
     from . import backend
     h, w = plane.shape
-    cp = backend.gpu()
-    if cp is not None:
-        try:
-            import cupyx.scipy.ndimage as cnd
-            gy = cp.arange(h, dtype=cp.float32)[:, None] + cp.asarray(dy)
-            gx = cp.arange(w, dtype=cp.float32)[None, :] + cp.asarray(dx)
-            coords = cp.stack([cp.broadcast_to(gy, (h, w)), cp.broadcast_to(gx, (h, w))])
-            res = cnd.map_coordinates(cp.asarray(plane, dtype=cp.float32), coords, order=3, mode="nearest")
-            out = cp.asnumpy(res).astype(np.float32)
-            del coords, res
-            cp.get_default_memory_pool().free_all_blocks()
-            return out
-        except Exception:  # noqa: BLE001  GPU 不行就用 CPU
-            pass
-    gy = np.arange(h, dtype=np.float32)[:, None] + dy
-    gx = np.arange(w, dtype=np.float32)[None, :] + dx
-    return ndimage.map_coordinates(plane, [np.broadcast_to(gy, (h, w)), np.broadcast_to(gx, (h, w))],
-                                   order=3, mode="nearest").astype(np.float32)
 
+    def run(cp):
+        if cp is None:
+            gy = np.arange(h, dtype=np.float32)[:, None] + dy
+            gx = np.arange(w, dtype=np.float32)[None, :] + dx
+            return ndimage.map_coordinates(plane, [np.broadcast_to(gy, (h, w)), np.broadcast_to(gx, (h, w))],
+                                           order=3, mode="nearest").astype(np.float32)
+        import cupyx.scipy.ndimage as cnd
+        gy = cp.arange(h, dtype=cp.float32)[:, None] + cp.asarray(dy)
+        gx = cp.arange(w, dtype=cp.float32)[None, :] + cp.asarray(dx)
+        coords = cp.stack([cp.broadcast_to(gy, (h, w)), cp.broadcast_to(gx, (h, w))])
+        res = cnd.map_coordinates(cp.asarray(plane, dtype=cp.float32), coords, order=3, mode="nearest")
+        out = cp.asnumpy(res).astype(np.float32)
+        del coords, res
+        cp.get_default_memory_pool().free_all_blocks()
+        return out
 
-measure_stars.last_radius = np.zeros(0)
+    return backend.prefer_gpu(run)

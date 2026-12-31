@@ -156,6 +156,8 @@ def cmd_editable(a) -> int:
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):  # 輸出接到檔案或別的程式時預設是 Big5，印不出 ✓ 會當掉
+        stream.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status")

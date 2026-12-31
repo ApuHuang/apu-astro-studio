@@ -2,7 +2,7 @@
 
 0.3.0 改成圖層的樣子（設計稿 2026-11-25，清單維持由上往下：「雖然是圖層，其實是步驟」）：
 - 每一列左邊是眼睛（停用＝隱藏這個圖層），右邊標這一層是「即時」「預覽」「烘焙」（presets.layer_kinds）；
-  重算時正在算的那一列顯示「重算 N%」、後面的顯示「等待」
+  重算時正在算的那一列換成進度（「50%」）、後面的顯示「等待」
 - 分組：線性底圖（去星以前）、無星圖、星點、兩者；組名一列有分支顏色的條
 - 最下面一行：烘焙圖層幾個就緒、正在算哪一層
 
@@ -21,13 +21,14 @@ from PySide6.QtWidgets import (QAbstractItemView, QFrame, QHBoxLayout, QLabel, Q
                                QPushButton, QVBoxLayout, QWidget)
 
 from .. import icons
+from ..i18n import bracket, listed
 from ..studio import presets
 from ..studio import tools as tools_mod
 from ..studio.chain import Step
 from ..studio.tools import T
 from ..theme import D, fonts
 from ..ui.var import Var
-from ..ui.widgets import Switch, label
+from ..ui.widgets import ElidedLabel, Switch, label
 
 BRANCH_TEXT = {"starless": T("無星圖", "Starless"), "stars": T("星點", "Stars"),
                "both": T("無星圖＋星點", "Starless + stars"), "base": T("線性底圖", "Linear base")}
@@ -41,6 +42,7 @@ KIND_STYLE = {presets.LIVE: ("#12352a", "#5fd3a0"), presets.PREVIEW: ("#3a2e12",
               presets.BAKED: ("#2c2c2c", "#b5b5b5")}
 BUSY_STYLE = ("#1d3354", "#8fbaf5")
 WAIT_STYLE = ("#242424", "#8a8a8a")
+WAIT_TEXT = T("等待", "Waiting")
 
 
 def _pill(text: str, style: tuple[str, str]) -> str:
@@ -94,17 +96,18 @@ class StepRow(QWidget):
         lay.addWidget(ic)
         box = QVBoxLayout()
         box.setSpacing(0)
-        box.addWidget(label(title, D.label if on else D.disabled, 9))
+        box.addWidget(ElidedLabel(title, D.label if on else D.disabled, 9))
         if sub:
-            box.addWidget(label(sub, D.beta if warn else D.secondary, 7.5))
+            box.addWidget(ElidedLabel(sub, D.beta if warn else D.secondary, 7.5))
         lay.addLayout(box, 1)
         self.badge = label("", D.secondary, 7.5)
         self.badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.badge.setFixedHeight(18)
-        # 寬度固定成放得下最長的字（「重算 100%」），換字時不用重新排版，各列的標籤也對齊
+        # 寬度固定成放得下最長的字，換字時不用重新排版，各列的標籤也對齊；其他的寬度都留給名稱
         fm = self.badge.fontMetrics()
-        self.badge.setFixedWidth(max(fm.horizontalAdvance(str(T("重算 100%", "Updating 100%"))),
-                                     fm.horizontalAdvance(str(T("等待", "Waiting")))) + 18)
+        texts = [str(t) for t in presets.LAYER_KIND_TEXT.values()] + [str(WAIT_TEXT), "100%"]
+        self.badge.setFixedWidth(max(fm.horizontalAdvance(t) for t in texts) + 18)
+        self.badge.setVisible(kind is not None)            # 來源沒有種類，也不會重算
         lay.addWidget(self.badge)
         self.set_state(None)
 
@@ -117,16 +120,18 @@ class StepRow(QWidget):
 
     def set_state(self, state: str | None, frac: float = 0.0) -> None:
         """右邊的標籤：None＝圖層種類；"busy"＝正在重算（進度）；"wait"＝等上面的算完。"""
+        tip = ""
         if state == "busy":
-            text, style = str(T(f"重算 {int(frac * 100)}%", f"Updating {int(frac * 100)}%")), BUSY_STYLE
+            text, style, tip = f"{int(frac * 100)}%", BUSY_STYLE, str(T("重算中", "Updating"))
         elif state == "wait":
-            text, style = str(T("等待", "Waiting")), WAIT_STYLE
+            text, style, tip = str(WAIT_TEXT), WAIT_STYLE, str(T("等上面的步驟算完", "Waiting for the steps above"))
         elif self.kind in KIND_STYLE:
             text, style = str(presets.LAYER_KIND_TEXT[self.kind]), KIND_STYLE[self.kind]
-            self.badge.setToolTip(str(presets.LAYER_KIND_HELP[self.kind]))
+            tip = str(presets.LAYER_KIND_HELP[self.kind])
         else:
             text, style = "", WAIT_STYLE
         self.badge.setText(text)
+        self.badge.setToolTip(tip)
         self.badge.setStyleSheet(_pill(text, style))
 
     def paintEvent(self, e) -> None:  # noqa: N802
@@ -152,8 +157,9 @@ class HeaderRow(QWidget):
         bar.setStyleSheet(f"background: {BRANCH_COLOR[branch]}; border-radius: 2px;")
         lay.addWidget(bar)
         lay.addWidget(label(str(BRANCH_TEXT[branch]), D.label, 8.5, bold=True))
-        lay.addStretch(1)
-        lay.addWidget(label(str(BRANCH_SUB[branch]), D.secondary, 7.5))
+        sub = ElidedLabel(str(BRANCH_SUB[branch]), D.secondary, 7.5)
+        sub.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        lay.addWidget(sub, 1)
 
 
 class StageRow(QWidget):
@@ -380,7 +386,9 @@ class StepPanel(QFrame):
         parts = []
         if merge:
             parts.append(str(T("匯合點：無星圖＋星點", "Merge point: starless + stars")))
-        if s.kind == "stretch":
+        if branch is None and s.layer == "stars":            # 去星關著：這一步沒有作用（清單上也標成提醒），只說這件事
+            parts.append(str(T("沒有星點層", "Inactive")))
+        elif s.kind == "stretch":
             parts.append(str({"auto": T("自動", "Auto"), "ghs": T("GHS", "GHS"), "arcsinh": T("保色", "Colour-preserving"),
                               "stf": T("STF", "STF")}.get(s.params.get("method", "auto"))))
         if s.mask.get("mode", "all") != "all":
@@ -415,8 +423,9 @@ class StepPanel(QFrame):
                 continue
             br = presets.branch_of(self.steps)
             short = {"starless": T("無星圖", "starless"), "stars": T("星點", "stars")}
-            names = "、".join((self.steps[i].label or str(tools_mod.get(self.steps[i].kind).title)) +
-                             (f"（{short[br[i]]}）" if br[i] in short else "") for i in members if self.steps[i].enabled)
+            names = listed((self.steps[i].label or str(tools_mod.get(self.steps[i].kind).title)) +
+                           (bracket(str(short[br[i]])) if br[i] in short else "")
+                           for i in members if self.steps[i].enabled)
             on = any(self.steps[i].enabled for i in members)
             row = StageRow(k + 1, str(title), names or str(T("（都關著）", "(all off)")), k in self.expanded, on)
             row.expand.connect(lambda k=k: self._toggle_expand(k))
