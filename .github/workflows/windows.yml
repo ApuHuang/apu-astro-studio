@@ -1,0 +1,98 @@
+# Windows 版：用 GitHub 的 Windows 主機打包，做法跟 macos.yml 一樣：
+# 裝三個專案的公開版本 → 跑測試 → 打包 → 冒煙測試 → zip。
+# 手動執行（Actions 頁面的 Run workflow，或 gh workflow run windows.yml）；填了 release 就打包那個標籤、把 zip 加到那個 Release。
+# 這裡的主機沒有 NVIDIA 顯示卡：CuPy、CUDA 照樣包進去，但冒煙測試只跑得到 CPU。
+# 公開之前要下載 zip，在有顯示卡的電腦上補跑（步驟在 README 的「打包與發布」）。
+
+name: Windows build
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "要加到哪個 Release（例如 v0.6.1）；留空只打包、不上傳"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      PYTHONUTF8: "1"          # 中文訊息用 UTF-8，不受主機的系統語系影響
+      PYTHONUNBUFFERED: "1"    # 輸出即時出現在記錄裡，卡住時才看得出卡在哪
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # 填了 release 就打包那個標籤的程式，不是執行當下那個分支的
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.release || github.ref }}
+          path: apu-astro-studio
+      - name: 組件版本（從 packaging/constraints.txt 讀）
+        id: ver
+        run: |
+          C=apu-astro-studio/packaging/constraints.txt
+          for n in pick photons processing; do
+            echo "$n=v$(grep -E "^apu-$n==" $C | cut -d= -f3 | tr -d '\r ')" >> "$GITHUB_OUTPUT"
+          done
+          cat "$GITHUB_OUTPUT"
+      # 三個專案用打過標籤的公開版本（跟 macOS 版、Tests 一樣）
+      - uses: actions/checkout@v7
+        with:
+          repository: ApuHuang/apu-pick
+          ref: ${{ steps.ver.outputs.pick }}
+          path: astro-light-selector
+      - uses: actions/checkout@v7
+        with:
+          repository: ApuHuang/apu-photons
+          ref: ${{ steps.ver.outputs.photons }}
+          path: ApuPhotonsUtility
+      - uses: actions/checkout@v7
+        with:
+          repository: ApuHuang/apu-processing
+          ref: ${{ steps.ver.outputs.processing }}
+          path: apu-processing
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: 安裝
+        run: |
+          python -m pip install --upgrade pip
+          # 版本照 packaging/constraints.txt（Windows 開發機測過的），不然會裝到當天最新的
+          C=apu-astro-studio/packaging/constraints.txt
+          python -m pip install -c $C PySide6 pyqtgraph pytest pyinstaller matplotlib onnxruntime-directml lz4 zstandard
+          # Photons 的 [gpu]＝CuPy 和整套 CUDA 函式庫。cuBLAS… 不會包進程式，但少了它們 PyInstaller 匯入 cupyx 會失敗、漏收模組
+          python -m pip install -c $C -e ./astro-light-selector -e "./ApuPhotonsUtility[gpu]" -e ./apu-processing
+          python -m pip install -c $C -e ./apu-astro-studio --no-deps
+          python -m pip list
+      - name: 測試
+        working-directory: apu-astro-studio
+        timeout-minutes: 30
+        env:
+          QT_QPA_PLATFORM: offscreen
+        # 測試裡要是跳出對話框，這裡沒有人按，會一直等下去：一項超過 5 分鐘就印出停在哪一行
+        run: python -m pytest -q -o faulthandler_timeout=300
+      - name: 打包（含冒煙測試）
+        working-directory: apu-astro-studio
+        timeout-minutes: 45
+        run: python packaging/build_exe.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: APUAstro-windows
+          path: apu-astro-studio/dist/*.zip
+      - name: 加到 Release
+        if: inputs.release != ''
+        working-directory: apu-astro-studio
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.release }}
+        run: gh release upload "$RELEASE" dist/*.zip --clobber
+      - name: 提醒補跑顯示卡測試
+        run: >-
+          echo "這台主機沒有 NVIDIA 顯示卡，打包後的測試只跑了 CPU。公開之前下載 zip，在有顯示卡的電腦上補跑：步驟在 README 的「打包與發布」。"
+          >> "$GITHUB_STEP_SUMMARY"

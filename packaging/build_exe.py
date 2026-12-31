@@ -1,17 +1,21 @@
-"""打包整合版：Windows 在這台機器，macOS 在 GitHub Actions（.github/workflows/macos.yml；PyInstaller 不能跨平台）。
+"""打包整合版。發布用的在 GitHub Actions 打包：Windows 是 .github/workflows/windows.yml，macOS 是 .github/workflows/macos.yml
+（PyInstaller 不能跨平台），兩個都是跑這支程式。在自己的電腦打包試用：
 
     .venv\\Scripts\\python packaging\\build_exe.py [--dist 資料夾]
 
 → Windows：dist/APUAstro/APUAstro.exe 與 dist/APUAstro-<版本>-win64.zip
 → macOS：dist/APUAstro.app 與 dist/APUAstro-<版本>-macos-<arm64|x86_64>.zip
 
-- 三個原本的專案用 editable 安裝的本機 repo，或用 tools/deps.py pin 照標籤安裝（見 README）；打包前對照
+- 三個原本的專案用 editable 安裝的 repo（GitHub 上是標籤的版本），或用 tools/deps.py pin 照標籤安裝（見 README）；打包前對照
   packaging/constraints.txt 的版本，不對就停下來，免得打包到另一個分支的程式。
 - GPU（只有 Windows）：跟 APU Photons 一樣包進 CuPy 與 CUDA runtime／NVRTC，有 NVIDIA 顯示卡就用、沒有就用 CPU；
-  用不到的 cuBLAS、cuFFT… 打包後刪掉（省 1.8 GB），由冒煙測試確認 GPU 疊圖仍正常。
+  用不到的 cuBLAS、cuFFT… 打包後刪掉（省 1.8 GB；電腦裝了 CUDA Toolkit 時 PyInstaller 才會收進來）。
   macOS 沒有 CUDA：疊圖用 CPU，AI 降噪用 onnxruntime 的 CPU（不包 CuPy）。
+- GitHub 的 Windows 主機沒有 NVIDIA 顯示卡，冒煙測試只跑得到 CPU：這裡只能確認 CuPy 載得進來、GPU 要用的檔案都在（check_gpu_files）。
+  公開之前要下載 zip，在有顯示卡的電腦上補跑：APUAstro.exe --smoke-test <light 資料夾> <結果檔> --expect-gpu
+  （步驟在 README 的「打包與發布」）。
 - 不包 tkinter、matplotlib（整合版的介面是 Qt，執行時不會載入它們）。
-- 打包完用合成星場實際跑一次打包好的程式（視窗、挑片多行程量測、CPU／GPU 疊圖、後製），都正常才算成功。
+- 打包完用合成星場實際跑一次打包好的程式（視窗、挑片多行程量測、CPU 疊圖、有顯示卡時再用 GPU 疊一次、後製），都正常才算成功。
   合成星場用 APU Photons 測試裡的產生器：打包前就先載入，找不到就停下來（不要打包十分鐘才失敗）。
 - 舊的 dist/APUAstro 正在執行（開著 APUAstro.exe）時先停下來：PyInstaller 會先刪舊資料夾，刪到一半遇到鎖住的檔案才失敗，
   開著的程式就少了檔案（2026-10-17 發生過）。要保留開著的版本就用 --dist 打包到別的資料夾。
@@ -46,6 +50,10 @@ EXCLUDES = ["pytest", "IPython", "PyQt5", "PyQt6", "PySide2", "notebook", "sphin
             "apu_processing.darkroom", "apu_processing.canvas", "apu_processing.curves"]
 GPU_CUDA_LIBS = ["cuda_runtime", "cuda_nvrtc"]
 UNUSED_CUDA = ("cublas", "cufft", "curand", "cusolver", "cusparse", "nvjitlink")
+# 顯示卡執行時要用的檔案（在 _internal 底下）：CUDA runtime、NVRTC、兩邊的標頭檔、AI 用的 DirectML
+GPU_FILES = ("nvidia/cuda_runtime/bin/cudart64_*.dll", "nvidia/cuda_runtime/include/cuda_fp8.h",
+             "nvidia/cuda_nvrtc/bin/nvrtc64_*.dll", "nvidia/cuda_nvrtc/bin/nvrtc-builtins64_*.dll",
+             "cupy/_core/include/cupy/_cccl/cub/cub/cub.cuh", "onnxruntime/capi/DirectML.dll")
 # 用不到的 Qt 模組（WebEngine 等很大）
 QT_EXCLUDES = ["PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets", "PySide6.QtWebEngineQuick",
                "PySide6.Qt3DCore", "PySide6.Qt3DRender", "PySide6.QtQuick", "PySide6.QtQml", "PySide6.QtCharts",
@@ -140,6 +148,7 @@ def build() -> Path:
         subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(app)], check=True)
         return app / "Contents" / "MacOS" / NAME
     prune_cuda(DIST / NAME)
+    check_gpu_files(DIST / NAME)
     return DIST / NAME / f"{NAME}.exe"
 
 
@@ -169,6 +178,15 @@ def prune_cuda(bundle: Path) -> None:
             removed += dll.stat().st_size
             dll.unlink()
     print(f"移除用不到的 CUDA 函式庫 {removed / 2**20:.0f} MB")
+
+
+def check_gpu_files(bundle: Path) -> None:
+    """GPU 要用的檔案都包進去了。沒有顯示卡的主機打包時，少了這些冒煙測試也照樣會過
+    （0.1.3 漏了 CUDA 標頭檔，到別人的電腦上才發現）。"""
+    missing = [p for p in GPU_FILES if not any((bundle / "_internal").glob(p))]
+    if missing:
+        raise SystemExit("打包少了顯示卡要用的檔案：" + "、".join(missing))
+    print(f"顯示卡要用的檔案都在（{len(GPU_FILES)} 項）")
 
 
 def photons_tests(dest: Path) -> Path:

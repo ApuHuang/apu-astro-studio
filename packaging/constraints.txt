@@ -1,8 +1,8 @@
 # 打包與測試用的套件版本：雲端每次都重新安裝，不鎖的話會裝到當天最新的版本，
 # 上游一改就可能打包失敗或行為不同（做法照 APU Photons 0.3）。
-# 這些是 Windows 開發機實際測過、打包用的版本。要升級時：本機升級、跑完測試與打包冒煙測試，再改這裡。
+# 這些是 Windows 開發機實際測過的版本。要升級時：本機升級、跑完測試與打包冒煙測試，再改這裡。
 # 用法：pip install -c packaging/constraints.txt ...
-# 不鎖的：rawpy（0.27.1 沒有 Intel Mac 的 wheel）、onnxruntime（Mac 用的版本跟 Windows 的 onnxruntime-directml 不同步）。
+# 不鎖的：Mac 的 rawpy（0.27.1 沒有 Intel Mac 的 wheel）、onnxruntime（Mac 用的版本跟 Windows 的 onnxruntime-directml 不同步）。
 numpy==2.5.3
 scipy==1.18.1
 astropy==8.0.1
@@ -22,8 +22,15 @@ matplotlib==3.11.2
 pytest==9.1.1
 pyinstaller==6.22.3
 pyinstaller-hooks-contrib==2026.8
-cupy-cuda12x==14.2.0
 onnxruntime-directml==1.24.4
+rawpy==0.27.1; sys_platform == "win32"
+
+# 顯示卡（只有 Windows）。雲端打包的主機沒有顯示卡、測不到，所以要跟開發機測過的完全一樣：
+# cuda-toolkit 決定整套 CUDA 函式庫的版本（12.9.2＝runtime 12.9.79、NVRTC 12.9.86；標頭檔要跟 NVRTC 同版，不然 kernel 編譯失敗），
+# cuda-pathfinder 是 CuPy 用來找這些 DLL 和標頭檔的
+cupy-cuda12x==14.2.0
+cuda-toolkit==12.9.2
+cuda-pathfinder==1.8.3
 
 # 內含的三個組件：確切版本（==）。它們不在 PyPI 上，雲端從 GitHub 對應的標籤（v<版本>）安裝，這裡的 == 擋版本不符
 # （.github/workflows 的 checkout 標籤從這三行讀；換版本只改這裡）。打包前 build_exe.py 也會對照。
