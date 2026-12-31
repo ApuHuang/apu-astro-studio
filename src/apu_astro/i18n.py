@@ -112,6 +112,9 @@ _ZH = {
     "compare.right": "成品",
     "pick.welcome.title": "挑片",
     "pick.welcome.sub": "量測星點、背景與追蹤，自動挑出要保留的 light frame",
+    "pick.welcome.hint": "按右上角「開啟」，選擇放 light frames 的資料夾",
+    "pick.welcome.ready": "按右上角「量測」開始",
+    "pick.welcome.measuring": "量測中，完成後會在這裡顯示結果",
     "stack.welcome.sub": "把 light 與 dark、flat、bias 一起加入，自動分類、配對、疊圖",
     "process.welcome.sub": "開一張疊好的影像，或疊圖紀錄（.recipe.json）合成多個濾鏡",
     "drop.hint": "也可以把檔案或資料夾拖進視窗",
@@ -129,6 +132,7 @@ _ZH = {
     "btn.details.hide": "收起詳細",
     "pick.total_exposure": "保留片總曝光",
     "pick.keys.hint": "鍵盤：K 保留　X 淘汰　A 自動",
+    "pick.closeup": "放大 ×2（點縮圖換位置）",
     "stack.empty.hint": "加入 light 與 dark、flat、bias 開始（Ctrl+O），或在挑片按「送去疊圖」",
 }
 
@@ -186,6 +190,9 @@ _EN = {
     "compare.right": "Result",
     "pick.welcome.title": "Pick",
     "pick.welcome.sub": "Measure stars, background and tracking, and keep the best light frames",
+    "pick.welcome.hint": "Click “Open” at the top right to choose a folder of light frames",
+    "pick.welcome.ready": "Click “Measure” at the top right to start",
+    "pick.welcome.measuring": "Measuring… results appear here when done",
     "stack.welcome.sub": "Add lights together with darks, flats and biases; they're sorted, matched and stacked",
     "process.welcome.sub": "Open a stacked image, or a stack record (.recipe.json) to combine filters",
     "drop.hint": "You can also drop files or folders onto the window",
@@ -203,6 +210,7 @@ _EN = {
     "btn.details.hide": "Hide details",
     "pick.total_exposure": "Kept Exposure",
     "pick.keys.hint": "Keys: K keep · X reject · A auto",
+    "pick.closeup": "Close-up ×2 (click the thumbnail to move)",
     "stack.empty.hint": "Add lights with darks, flats and biases to begin (Ctrl+O), or use Send to Stack in Pick",
 }
 
